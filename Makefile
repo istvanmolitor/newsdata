@@ -12,7 +12,7 @@ NLP_MODEL_WHEEL   := data/models/$(NLP_MODEL)-$(NLP_MODEL_VERSION)-py3-none-any.
 
 .PHONY: help install install-backend install-frontend install-nlp db db-stop db-logs start \
         backend frontend dev build clean add download save feed-add feeds \
-        parse reclassify faces nlp persons wiki parsers
+        parse reclassify faces nlp persons wiki index similar parsers es es-stop
 
 help: ## Elérhető parancsok listája
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
@@ -47,6 +47,12 @@ install-frontend: ## npm csomagok
 db: ## Postgres indítása (docker compose), megvárja, amíg elérhető
 	docker compose up -d --wait db
 
+es: ## Elasticsearch indítása (docker compose), megvárja, amíg elérhető
+	docker compose up -d --wait es
+
+es-stop: ## Elasticsearch leállítása
+	docker compose stop es
+
 db-stop: ## Postgres leállítása
 	docker compose stop db
 
@@ -63,7 +69,7 @@ frontend: ## Csak a frontend dev szerver (alapból http://localhost:5173)
 
 start: dev ## Ugyanaz, mint a make dev
 
-dev: db ## Adatbázis + backend + frontend egyszerre, kiírja a linket (Ctrl+C leállítja)
+dev: db es ## Adatbázis + Elasticsearch + backend + frontend egyszerre, kiírja a linket (Ctrl+C leállítja)
 	@for port in $(API_PORT) $(WEB_PORT); do \
 		if (exec 3<>/dev/tcp/127.0.0.1/$$port) 2>/dev/null; then \
 			echo "HIBA: a $$port port foglalt. Állítsd le az ott futó programot, vagy adj meg másikat (API_PORT=..., WEB_PORT=...)."; \
@@ -128,6 +134,12 @@ persons: ## Az elemzett cikkek személyeinek felvétele: make persons [LIMIT=100
 
 wiki: ## A személyek Wikipédia-szócikke (link + kép): make wiki [LIMIT=1000] [RECHECK=1] [DOWNLOAD=1]
 	cd backend && $(VPY) -m newsdata.cli wiki $(or $(LIMIT),1000) $(if $(RECHECK),--recheck) $(if $(DOWNLOAD),--download)
+
+index: ## A cikkek indexelése az Elasticsearch-ben: make index [DOMAIN=index.hu] [REINDEX=1] [RECREATE=1]
+	cd backend && $(VPY) -m newsdata.cli index $(or $(LIMIT),100000) $(if $(DOMAIN),-d $(DOMAIN)) $(if $(REINDEX),--reindex) $(if $(RECREATE),--recreate)
+
+similar: ## Hasonló cikkek (± 1 hét) mentése az article_similarities táblába: make similar [LIMIT=10000] [DOMAIN=index.hu] [RECOMPUTE=1]
+	cd backend && $(VPY) -m newsdata.cli similar $(or $(LIMIT),10000) $(if $(DOMAIN),-d $(DOMAIN)) $(if $(RECOMPUTE),--recompute)
 
 parsers: ## A regisztrált domain parserek listája
 	cd backend && $(VPY) -m newsdata.cli parsers

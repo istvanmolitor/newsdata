@@ -10,6 +10,7 @@ import sys
 from . import repository as repo
 from .nlp import NlpError
 from .parsers import LINK_TYPES, registered_parsers
+from .search import SearchError
 from .scraper import normalize_host, validate_url
 
 
@@ -173,6 +174,38 @@ def cmd_wiki(args: argparse.Namespace) -> int:
     return 0 if counts["error"] == 0 else 1
 
 
+def cmd_index(args: argparse.Namespace) -> int:
+    with repo.connect() as conn:
+        try:
+            domain_id = find_domain_id(conn, args.domain)
+            if args.recreate:
+                repo.search.delete_index()
+                args.reindex = True
+            indexed, failed = repo.index_pending(conn, args.limit, domain_id, args.reindex)
+            removed = repo.prune_index(conn)
+        except (LookupError, SearchError) as exc:
+            print(exc, file=sys.stderr)
+            return 1
+    print(f"Elasticsearch: {indexed} cikk indexelve, {failed} hibás, {removed} törölt cikk eltávolítva")
+    return 0 if failed == 0 else 1
+
+
+def cmd_similar(args: argparse.Namespace) -> int:
+    with repo.connect() as conn:
+        try:
+            domain_id = find_domain_id(conn, args.domain)
+            if not args.no_index:
+                indexed, index_failed = repo.index_pending(conn, args.limit, domain_id)
+                if indexed or index_failed:
+                    print(f"Elasticsearch: {indexed} cikk indexelve, {index_failed} hibás")
+            articles, links, failed = repo.find_pending_similarities(conn, args.limit, domain_id, args.recompute)
+        except (LookupError, SearchError) as exc:
+            print(exc, file=sys.stderr)
+            return 1
+    print(f"Hasonló cikkek: {articles} cikk feldolgozva, {links} kapcsolat mentve, {failed} hibás")
+    return 0 if failed == 0 else 1
+
+
 def cmd_parsers(_: argparse.Namespace) -> int:
     for host, name in registered_parsers().items():
         print(f"{host:30} {name}")
@@ -248,6 +281,24 @@ def main() -> int:
     wiki.add_argument("--recheck", action="store_true", help="A már keresett személyeket is újra keresi")
     wiki.add_argument("--download", action="store_true", help="Az új szócikkek azonnali letöltése (és feldolgozása)")
     wiki.set_defaults(func=cmd_wiki)
+
+    index = subparsers.add_parser("index", help="A cikkek indexelése az Elasticsearch-ben")
+    index.add_argument("limit", type=int, nargs="?", default=100000, help="Legfeljebb ennyi cikket indexel")
+    index.add_argument("-d", "--domain", help="Csak ennek a domainnek a cikkei")
+    index.add_argument("--reindex", action="store_true", help="A már indexelt cikkeket is újra indexeli")
+    index.add_argument("--recreate", action="store_true", help="Az index törlése és újbóli felépítése")
+    index.set_defaults(func=cmd_index)
+
+    similar = subparsers.add_parser(
+        "similar",
+        help="A hasonló cikkek megkeresése az Elasticsearch-ben (± egy héten belül), és mentése az "
+        "article_similarities táblába",
+    )
+    similar.add_argument("limit", type=int, nargs="?", default=10000, help="Legfeljebb ennyi cikket dolgoz fel")
+    similar.add_argument("-d", "--domain", help="Csak ennek a domainnek a cikkei")
+    similar.add_argument("--recompute", action="store_true", help="A már feldolgozott cikkeket is újra feldolgozza")
+    similar.add_argument("--no-index", action="store_true", help="Előtte ne indexelje a még nem indexelt cikkeket")
+    similar.set_defaults(func=cmd_similar)
 
     parsers = subparsers.add_parser("parsers", help="A regisztrált domain parserek listája")
     parsers.set_defaults(func=cmd_parsers)

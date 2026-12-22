@@ -11,7 +11,19 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from .config import DATABASE_URL, FACES_DIR, HTML_DIR, MAX_ATTEMPTS, PERSON_IMAGES_DIR, PROJECT_ROOT, WIKI_LANG
+from . import search
+from .config import (
+    DATABASE_URL,
+    FACES_DIR,
+    HTML_DIR,
+    MAX_ATTEMPTS,
+    PERSON_IMAGES_DIR,
+    PROJECT_ROOT,
+    SIMILARITY_MAX,
+    SIMILARITY_MIN_SCORE,
+    SIMILARITY_WINDOW_DAYS,
+    WIKI_LANG,
+)
 from .faces import FaceError, decode_image, detect_faces_in_url, fetch_image
 from .feeds import fetch_feed
 from .nlp import NlpError, analyze, is_hungarian
@@ -618,6 +630,195 @@ def get_article(conn: psycopg.Connection, article_id: int) -> dict | None:
             (article_id,),
         ).fetchall()
     return article
+
+
+# --- Elasticsearch: indexelés, keresés, hasonló cikkek -------------------------
+
+ES_DOCUMENT_SQL = """
+    SELECT a.id, a.url, d.host AS domain, a.title, a.lead, a.content, a.section, a.authors, a.tags, a.language,
+           a.published_at, a.created_at
+    FROM articles a JOIN domains d ON d.id = a.domain_id
+"""
+
+
+def index_pending(
+    conn: psycopg.Connection, limit: int, domain_id: int | None = None, reindex: bool = False, batch: int = 200
+) -> tuple[int, int]:
+    """A még nem indexelt, illetve az indexelés óta újra feldolgozott (reindex esetén az összes) cikk
+    indexelése az Elasticsearch-ben. Visszaadja: (indexelt, hibás). SearchError, ha az ES nem érhető el."""
+    search.ensure_index()
+    ids = [
+        r[0]
+        for r in conn.execute(
+            """
+            SELECT id FROM articles
+            WHERE (%(reindex)s OR es_indexed_at IS NULL OR es_indexed_at < parsed_at)
+              AND (%(domain_id)s::bigint IS NULL OR domain_id = %(domain_id)s)
+            ORDER BY id
+            LIMIT %(limit)s
+            """,
+            {"reindex": reindex, "domain_id": domain_id, "limit": limit},
+        )
+    ]
+    indexed = failed = 0
+    for start in range(0, len(ids), batch):
+        ok, errors = index_ids(conn, ids[start : start + batch])
+        indexed += len(ok)
+        failed += len(errors)
+        log.info("Indexelve: %d / %d cikk", indexed + failed, len(ids))
+    return indexed, failed
+
+
+def index_ids(conn: psycopg.Connection, ids: list[int]) -> tuple[list[int], dict[int, str]]:
+    """A megadott cikkek indexelése egy bulk kérésben. Visszaadja: (sikeres id-k, {hibás id: hiba})."""
+    # A dokumentum az indexelés kezdetének állapota: ha közben újra feldolgozzák, a parsed_at későbbi lesz
+    started = conn.execute("SELECT now()").fetchone()[0]
+    rows = conn.cursor(row_factory=dict_row).execute(f"{ES_DOCUMENT_SQL} WHERE a.id = ANY(%s)", (ids,)).fetchall()
+    ok, errors = search.index_articles(rows)
+    with conn.transaction():
+        conn.execute("UPDATE articles SET es_indexed_at = %s, es_error = NULL WHERE id = ANY(%s)", (started, ok))
+        with conn.cursor() as cur:
+            cur.executemany("UPDATE articles SET es_error = %s WHERE id = %s", [(e, i) for i, e in errors.items()])
+    for article_id, error in errors.items():
+        log.warning("HIBA  indexelés cikk %s: %s", article_id, error)
+    return ok, errors
+
+
+def refresh_article_similarities(conn: psycopg.Connection, article_id: int) -> int:
+    """Egy cikk indexelése (ha még nincs indexelve, vagy azóta újra feldolgozták) és a hasonló cikkeinek
+    megkeresése. LookupError, ha a cikk nem létezik; SearchError, ha az indexelés nem sikerült."""
+    row = conn.execute(
+        "SELECT es_indexed_at IS NOT NULL AND es_indexed_at >= parsed_at FROM articles WHERE id = %s", (article_id,)
+    ).fetchone()
+    if not row:
+        raise LookupError(f"Ismeretlen cikk: {article_id}")
+    if not row[0]:
+        search.ensure_index()
+        _, errors = index_ids(conn, [article_id])
+        if errors:
+            raise search.SearchError(errors[article_id])
+    return find_similar_articles(conn, article_id)
+
+
+def prune_index(conn: psycopg.Connection) -> int:
+    """Az adatbázisból már törölt cikkek eltávolítása az indexből. Visszaadja a törölt dokumentumok számát."""
+    removed, after = 0, 0
+    while ids := search.indexed_ids(after):
+        existing = {r[0] for r in conn.execute("SELECT id FROM articles WHERE id = ANY(%s)", (ids,))}
+        orphans = [i for i in ids if i not in existing]
+        search.delete_articles(orphans)
+        removed += len(orphans)
+        after = ids[-1]
+    return removed
+
+
+def find_similar_articles(conn: psycopg.Connection, article_id: int) -> int:
+    """Az Elasticsearch-ben megkeresi a cikkhez hasonló cikkeket (a megjelenésétől számított
+    ± SIMILARITY_WINDOW_DAYS napon belül), és felülírja vele a cikk article_similarities sorait.
+    Visszaadja a hasonló cikkek számát. LookupError, ha a cikk nincs indexelve."""
+    row = conn.execute(
+        "SELECT COALESCE(published_at, created_at), es_indexed_at FROM articles WHERE id = %s", (article_id,)
+    ).fetchone()
+    if not row:
+        raise LookupError(f"Ismeretlen cikk: {article_id}")
+    date, indexed_at = row
+    if indexed_at is None:
+        raise LookupError(f"A cikk még nincs indexelve: {article_id}")
+    hits = search.similar_articles(article_id, date, SIMILARITY_WINDOW_DAYS, SIMILARITY_MAX, SIMILARITY_MIN_SCORE)
+    # Az indexben maradt, de az adatbázisból már törölt cikkek kimaradnak
+    existing = {r[0] for r in conn.execute("SELECT id FROM articles WHERE id = ANY(%s)", ([i for i, _ in hits],))}
+    hits = [(i, score) for i, score in hits if i in existing]
+    with conn.transaction():
+        conn.execute("DELETE FROM article_similarities WHERE article_id = %s", (article_id,))
+        with conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO article_similarities (article_id, similar_article_id, score) VALUES (%s, %s, %s)",
+                [(article_id, i, score) for i, score in hits],
+            )
+        conn.execute("UPDATE articles SET similar_at = now() WHERE id = %s", (article_id,))
+    return len(hits)
+
+
+def find_pending_similarities(
+    conn: psycopg.Connection, limit: int, domain_id: int | None = None, recompute: bool = False
+) -> tuple[int, int, int]:
+    """Az indexelt, de még nem vizsgált, illetve azóta újraindexelt (recompute esetén az összes indexelt) cikkek
+    hasonló cikkeinek megkeresése és mentése. Visszaadja: (cikk, kapcsolat, hibás)."""
+    rows = conn.execute(
+        """
+        SELECT id FROM articles
+        WHERE es_indexed_at IS NOT NULL
+          AND (%(recompute)s OR similar_at IS NULL OR similar_at < es_indexed_at)
+          AND (%(domain_id)s::bigint IS NULL OR domain_id = %(domain_id)s)
+        ORDER BY id
+        LIMIT %(limit)s
+        """,
+        {"recompute": recompute, "domain_id": domain_id, "limit": limit},
+    ).fetchall()
+    articles = links = failed = 0
+    for n, (article_id,) in enumerate(rows, 1):
+        try:
+            links += find_similar_articles(conn, article_id)
+            articles += 1
+        except search.SearchError:
+            raise
+        except Exception as exc:
+            failed += 1
+            log.warning("HIBA  hasonló cikkek %s: %s", article_id, exc)
+        if n % 100 == 0:
+            log.info("Hasonló cikkek: %d / %d cikk", n, len(rows))
+    return articles, links, failed
+
+
+def similar_articles(conn: psycopg.Connection, article_id: int, limit: int = 20) -> list[dict]:
+    """A cikkhez hasonló cikkek, a leghasonlóbb elöl. Mindkét irányú kapcsolatot figyelembe veszi (a később
+    megjelent cikkek a korábbiakhoz mérve kerülnek be), páronként a nagyobb pontszámmal."""
+    return (
+        conn.cursor(row_factory=dict_row)
+        .execute(
+            f"""
+            WITH s AS (
+                SELECT other_id, max(score) AS score
+                FROM (
+                    SELECT similar_article_id AS other_id, score FROM article_similarities WHERE article_id = %(id)s
+                    UNION ALL
+                    SELECT article_id, score FROM article_similarities WHERE similar_article_id = %(id)s
+                ) pairs
+                GROUP BY other_id
+            )
+            SELECT {ARTICLE_LIST_COLUMNS}, s.score
+            FROM s JOIN articles a ON a.id = s.other_id JOIN domains d ON d.id = a.domain_id
+            ORDER BY s.score DESC
+            LIMIT %(limit)s
+            """,
+            {"id": article_id, "limit": limit},
+        )
+        .fetchall()
+    )
+
+
+def search_articles(
+    conn: psycopg.Connection, q: str, limit: int, offset: int, domain: str | None = None
+) -> tuple[list[dict], int]:
+    """Szabad szavas keresés az Elasticsearch-ben (cím, lead, szöveg), a legrelevánsabb elöl.
+    Visszaadja: (cikkek score és highlight mezővel, találatok száma). SearchError, ha az ES nem érhető el."""
+    hits, total = search.search_articles(q, domain, limit, offset)
+    rows = {
+        r["id"]: r
+        for r in conn.cursor(row_factory=dict_row).execute(
+            f"""
+            SELECT {ARTICLE_LIST_COLUMNS}
+            FROM articles a JOIN domains d ON d.id = a.domain_id
+            WHERE a.id = ANY(%s)
+            """,
+            ([h["id"] for h in hits],),
+        )
+    }
+    items = []
+    for hit in hits:
+        if row := rows.get(hit["id"]):  # az indexben maradt, de már törölt cikkek kimaradnak
+            items.append({**row, "score": hit["score"], "highlight": hit["highlight"]})
+    return items, total
 
 
 IMAGE_FACE_FILTERS = {

@@ -7,6 +7,7 @@
   - `newsdata/scraper.py` – URL-kezelés, HTML letöltés és mentés
   - `newsdata/feeds.py` – RSS/Atom csatornák letöltése, feldolgozása
   - `newsdata/parsers/` – domainenkénti cikk-parserek (`base.py`: közös ős `BaseParser`, DTO-k `ArticleDTO`, `ImageDTO`; `index_hu.py`, `telex_hu.py`; a többi domainre `GenericParser`)
+  - `newsdata/search.py` – Elasticsearch: indexelés, keresés, hasonló cikkek (`ES_URL`, `ES_INDEX` env változók)
   - `newsdata/nlp.py` – a magyar cikkek nyelvi elemzése (HuSpaCy)
   - `newsdata/repository.py` – adatbázis-műveletek
   - `newsdata/api.py` – HTTP API (`/api/...`)
@@ -22,7 +23,7 @@
 
 ```bash
 make install   # virtualenv + pip csomagok + HuSpaCy modell + npm csomagok
-make dev       # Postgres + backend (:8000) + frontend (:5173), Ctrl+C mindet leállítja
+make dev       # Postgres + Elasticsearch + backend (:8000) + frontend (:5173), Ctrl+C mindet leállítja
 ```
 
 További parancsok: `make help`. Portok felülírhatók: `make dev API_PORT=8001 WEB_PORT=5174`.
@@ -41,6 +42,8 @@ make faces [LIMIT=1000] [DOMAIN=index.hu] [RECHECK=1]           # arcfelismerés
 make nlp [LIMIT=1000] [DOMAIN=index.hu] [REANALYZE=1]           # a magyar cikkek nyelvi elemzése (HuSpaCy)
 make persons [LIMIT=10000] [DOMAIN=index.hu] [REBUILD=1]        # az elemzett cikkek személyeinek felvétele
 make wiki [LIMIT=1000] [RECHECK=1] [DOWNLOAD=1]                  # a személyek Wikipédia-szócikke és képe
+make index [DOMAIN=index.hu] [REINDEX=1] [RECREATE=1]          # a cikkek indexelése az Elasticsearch-ben
+make similar [LIMIT=10000] [DOMAIN=index.hu] [RECOMPUTE=1]       # hasonló cikkek mentése (article_similarities)
 make parsers                                                    # regisztrált domain parserek
 ```
 
@@ -103,6 +106,25 @@ után a `WikipediaParser` cikket készít belőle), a szócikk fő képét pedig
 `not_person`); `RECHECK=1` esetén a már keresett személyeket is újra keresi, `DOWNLOAD=1` az új szócikkeket rögtön
 le is tölti. Ha a linket kézzel módosítják, a következő futás újra feldolgozza a személyt.
 
+## Keresés és hasonló cikkek (Elasticsearch)
+
+A `make es` elindítja az Elasticsearch-öt (docker compose, `http://localhost:9200`, a `make dev` is elindítja).
+A `make index` a még nem indexelt, illetve az indexelés óta újra feldolgozott cikkeket (`articles.es_indexed_at`)
+az `articles` indexbe írja (cím, lead, szöveg a beépített `hungarian` elemzővel; domain, rovat, szerzők, címkék,
+dátumok), és eltávolítja az indexből az adatbázisból már törölt cikkeket. Hiba esetén az `articles.es_error` mező
+mutatja az okát. `REINDEX=1`: mindent újra indexel, `RECREATE=1`: az indexet törli és újraépíti (pl. mapping-változáskor).
+
+Keresés: `GET /api/articles/search?q=...` (és a frontend cikklistájának keresőmezője) – az összes szónak szerepelnie
+kell, a pontos kifejezés előnyt kap; a találatok relevancia szerint, kiemelt részletekkel jönnek.
+
+A `make similar` (előtte indexeli a hiányzó cikkeket) minden még nem vizsgált, illetve azóta újraindexelt cikkhez
+(`articles.similar_at`) egy `more_like_this` lekérdezéssel megkeresi a hozzá hasonló cikkeket a megjelenésétől
+(ennek hiányában a felvételétől) számított ± `SIMILARITY_WINDOW_DAYS` (alapból 7) napon belül, és az
+`article_similarities` táblába menti őket (`article_id`, `similar_article_id`, `score`). A `score` az Elasticsearch
+pontszáma: nem normált, és nem szimmetrikus, ezért egy cikkpár mindkét irányban szerepelhet (egy később megjelent
+cikk a korábbiakhoz mérve kerül be; a `GET /api/articles/{id}/similar` mindkét irányt figyelembe veszi).
+Cikkenként legfeljebb `SIMILARITY_MAX` (20) kapcsolat kerül be, legalább `SIMILARITY_MIN_SCORE` (10) pontszámmal.
+
 Új domain parsere: egy új modul a `backend/newsdata/parsers/` mappában, benne egy `BaseParser`
 leszármazott `domains = ("pelda.hu",)` attribútummal és szelektorokkal (`content_selector`,
 `lead_selector`, `main_image_selector`, `content_exclude`), szükség esetén felülírt `extract_*`
@@ -119,7 +141,10 @@ metódusokkal. A parser automatikusan regisztrálódik.
 | POST | `/api/links` | linkek felvétele `{"urls": [...], "download": true, "type": "article"}` (`type` elhagyható) |
 | POST | `/api/links/{id}/parse` | egy letöltött link (újra)feldolgozása |
 | GET | `/api/articles?domain=&q=&person=&limit=&offset=` | cikkek, legfrissebb elöl |
+| GET | `/api/articles/search?q=&domain=&limit=&offset=` | keresés a cikkekben (Elasticsearch), relevancia szerint, kiemelésekkel |
 | GET | `/api/articles/{id}` | egy cikk szöveggel és képekkel |
+| GET | `/api/articles/{id}/similar?limit=` | a hasonló cikkek (± 1 hét) pontszámmal, az `article_similarities` táblából |
+| POST | `/api/articles/{id}/similar` | a cikk indexelése (ha kell) és a hasonló cikkeinek újbóli keresése |
 | GET | `/api/domains/{domain}/articles` | a domain cikkei |
 | POST | `/api/domains/{domain}/articles/parse?reparse=` | a domain letöltött cikkeinek feldolgozása |
 | GET | `/api/images?domain=&q=&face=&limit=&offset=` | a cikkek képei; `q`: képaláírás, alt, cikkcím; `face`: `yes`, `no`, `unchecked`, `error` |

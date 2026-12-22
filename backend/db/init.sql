@@ -176,3 +176,25 @@ CREATE TABLE IF NOT EXISTS person_images (
 );
 
 CREATE INDEX IF NOT EXISTS person_images_person_idx ON person_images (person_id);
+
+-- Elasticsearch (make index): az utolsó sikeres indexelés ideje; ha a cikket azóta újra feldolgoztuk
+-- (parsed_at későbbi), újra indexeljük
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS es_indexed_at TIMESTAMPTZ;
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS es_error TEXT;  -- NULL, ha az utolsó indexelés sikeres volt
+
+-- A hasonló cikkek keresésének ideje (make similar); ha a cikket azóta újraindexeltük, újra keressük
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS similar_at TIMESTAMPTZ;
+
+-- Két cikk hasonlósága: az Elasticsearch more_like_this pontszáma, amikor az article_id cikkhez keresünk hasonlót
+-- (a megjelenésük legfeljebb SIMILARITY_WINDOW_DAYS napra van egymástól). A pontszám nem szimmetrikus,
+-- ezért egy cikkpár mindkét irányban szerepelhet.
+CREATE TABLE IF NOT EXISTS article_similarities (
+    article_id         BIGINT NOT NULL REFERENCES articles (id) ON DELETE CASCADE,
+    similar_article_id BIGINT NOT NULL REFERENCES articles (id) ON DELETE CASCADE,
+    score              REAL NOT NULL,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (article_id, similar_article_id),
+    CHECK (article_id <> similar_article_id)
+);
+
+CREATE INDEX IF NOT EXISTS article_similarities_similar_idx ON article_similarities (similar_article_id);

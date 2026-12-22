@@ -31,12 +31,9 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    articles.value = await api.listArticles({
-      domain: domain.value,
-      q: q.value,
-      limit: PAGE_SIZE,
-      offset: (page.value - 1) * PAGE_SIZE,
-    })
+    const params = { domain: domain.value, q: q.value, limit: PAGE_SIZE, offset: (page.value - 1) * PAGE_SIZE }
+    // Szöveges keresésnél az Elasticsearch a cím, a lead és a szöveg alapján, relevancia szerint rendez
+    articles.value = q.value ? await api.searchArticles(params) : await api.listArticles(params)
   } catch (e) {
     error.value = e.message
   } finally {
@@ -70,7 +67,7 @@ watch(q, (value) => {
           <option v-for="d in domains" :key="d.id" :value="d.domain">{{ d.domain }} ({{ d.articles }})</option>
         </select>
       </label>
-      <input v-model="search" class="grow" type="search" placeholder="Keresés a címben és a leadben" />
+      <input v-model="search" class="grow" type="search" placeholder="Keresés a cikkekben (cím, lead, szöveg)" />
       <button type="submit" :disabled="loading">Keresés</button>
     </form>
 
@@ -84,8 +81,11 @@ watch(q, (value) => {
           <img v-if="a.image_url" :src="a.image_url" alt="" loading="lazy" referrerpolicy="no-referrer" />
         </RouterLink>
         <div>
-          <RouterLink :to="{ name: 'article', params: { id: a.id } }" class="article-title">{{ a.title }}</RouterLink>
-          <p v-if="a.lead" class="lead-clamp">{{ a.lead }}</p>
+          <!-- A kiemelt részletek HTML-kódoltak (encoder: html), csak a <mark> jelölés HTML bennük -->
+          <RouterLink v-if="a.highlight?.title" :to="{ name: 'article', params: { id: a.id } }" class="article-title" v-html="a.highlight.title[0]" />
+          <RouterLink v-else :to="{ name: 'article', params: { id: a.id } }" class="article-title">{{ a.title }}</RouterLink>
+          <p v-if="a.highlight?.content || a.highlight?.lead" class="lead-clamp" v-html="(a.highlight.content ?? a.highlight.lead).join(' … ')" />
+          <p v-else-if="a.lead" class="lead-clamp">{{ a.lead }}</p>
           <p class="meta">
             <span>{{ a.domain }}</span>
             <span v-if="a.section">{{ a.section }}</span>

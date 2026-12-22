@@ -33,6 +33,13 @@ export const api = {
     if (q) params.set('q', q)
     return request(`/articles?${params}`)
   },
+  searchArticles: ({ domain, q, limit, offset }) => {
+    const params = new URLSearchParams({ q, limit, offset })
+    if (domain) params.set('domain', domain)
+    return request(`/articles/search?${params}`)
+  },
+  similarArticles: (id) => request(`/articles/${id}/similar`),
+  findSimilarArticles: (id) => request(`/articles/${id}/similar`, { method: 'POST' }),
   listImages: ({ domain, q, face, limit, offset }) => {
     const params = new URLSearchParams({ limit, offset })
     if (domain) params.set('domain', domain)

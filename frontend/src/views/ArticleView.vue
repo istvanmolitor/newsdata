@@ -12,6 +12,8 @@ const loading = ref(false)
 const reparsing = ref(false)
 const detecting = ref(false)
 const analyzing = ref(false)
+const similar = ref([])
+const findingSimilar = ref(false)
 
 const ENTITY_LABELS = { PER: 'Személyek', ORG: 'Szervezetek', LOC: 'Helyek', MISC: 'Egyéb' }
 
@@ -50,6 +52,26 @@ async function load() {
     error.value = e.message
   } finally {
     loading.value = false
+  }
+}
+
+async function loadSimilar() {
+  try {
+    similar.value = await api.similarArticles(props.id)
+  } catch {
+    similar.value = []
+  }
+}
+
+async function findSimilar() {
+  findingSimilar.value = true
+  error.value = ''
+  try {
+    similar.value = await api.findSimilarArticles(article.value.id)
+  } catch (e) {
+    error.value = e.message
+  } finally {
+    findingSimilar.value = false
   }
 }
 
@@ -95,7 +117,14 @@ function back() {
   else router.push({ name: 'articles' })
 }
 
-watch(() => props.id, load, { immediate: true })
+watch(
+  () => props.id,
+  () => {
+    load()
+    loadSimilar()
+  },
+  { immediate: true },
+)
 </script>
 
 <template>
@@ -187,6 +216,20 @@ watch(() => props.id, load, { immediate: true })
       Szövegelemzési hiba: {{ article.nlp_error }}
     </p>
 
+    <section v-if="similar.length">
+      <h2>Hasonló cikkek ({{ similar.length }})</h2>
+      <ul class="similar-list">
+        <li v-for="s in similar" :key="s.id">
+          <RouterLink :to="{ name: 'article', params: { id: s.id } }">{{ s.title }}</RouterLink>
+          <span class="meta">
+            <span>{{ s.domain }}</span>
+            <span>{{ formatDate(s.published_at) }}</span>
+            <span title="Elasticsearch more_like_this pontszám">{{ Math.round(s.score) }}</span>
+          </span>
+        </li>
+      </ul>
+    </section>
+
     <p v-if="article.tags.length" class="tags">
       <span v-for="t in article.tags" :key="t" class="badge">{{ t }}</span>
     </p>
@@ -217,6 +260,9 @@ watch(() => props.id, load, { immediate: true })
     </button>
     <button v-if="article.images.length" class="secondary" :disabled="detecting" @click="detectFaces">
       {{ detecting ? 'Arcfelismerés…' : unchecked ? 'Arcfelismerés' : 'Arcfelismerés újra' }}
+    </button>
+    <button class="secondary" :disabled="findingSimilar" @click="findSimilar">
+      {{ findingSimilar ? 'Keresés…' : 'Hasonló cikkek keresése' }}
     </button>
     <button class="secondary" :disabled="analyzing" @click="analyze">
       {{ analyzing ? 'Elemzés…' : article.nlp_status ? 'Szövegelemzés újra' : 'Szövegelemzés' }}

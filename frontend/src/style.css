@@ -164,3 +164,9 @@ figcaption { color: var(--muted); font-size: 0.82rem; margin-top: 0.35rem; }
 .tags .badge.entity-ORG { background: #fef3c7; color: #92400e; }
 .tags .badge.entity-LOC { background: #dcfce7; color: #166534; }
 .tags .badge .count { margin-left: 0.35rem; opacity: 0.65; font-size: 0.72rem; }
+
+.similar-list { list-style: none; margin: 0; padding: 0; }
+.similar-list li { padding: 0.4rem 0; border-bottom: 1px solid var(--border); }
+.similar-list li:last-child { border-bottom: none; }
+.similar-list .meta { margin: 0.1rem 0 0; }
+mark { background: #fde68a; color: inherit; padding: 0 0.1em; border-radius: 2px; }

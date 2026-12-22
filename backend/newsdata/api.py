@@ -18,6 +18,7 @@ from .config import CORS_ORIGINS
 from .nlp import NlpError
 from .parsers import LinkType, ParseError, registered_parsers
 from .scraper import normalize_host, validate_url
+from .search import SearchError
 from .wikipedia import WikiError
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -303,6 +304,22 @@ class ArticlePage(BaseModel):
     offset: int
 
 
+class ArticleSearchHit(ArticleSummary):
+    score: float  # Elasticsearch relevancia
+    highlight: dict[str, list[str]]  # mezőnként a találatot tartalmazó részletek, <mark> jelöléssel (HTML)
+
+
+class ArticleSearchPage(BaseModel):
+    items: list[ArticleSearchHit]
+    total: int
+    limit: int
+    offset: int
+
+
+class SimilarArticle(ArticleSummary):
+    score: float  # az Elasticsearch more_like_this pontszáma (nem normált)
+
+
 class ImageListItem(BaseModel):
     id: int
     url: str
@@ -554,6 +571,43 @@ def list_articles(
         domain_id = require_domain(conn, domain) if domain else None
         items, total = repo.list_articles(conn, limit, offset, domain_id, (q or "").strip() or None, person)
     return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+
+@api.get("/articles/search", response_model=ArticleSearchPage)
+def search_articles(
+    q: str = Query(..., min_length=1, description="Keresés a címben, a leadben és a szövegben (Elasticsearch)"),
+    domain: str | None = None,
+    limit: int = Query(20, ge=1, le=200),
+    offset: int = Query(0, ge=0, le=10000),
+) -> dict:
+    """Szabad szavas keresés a cikkekben, a legrelevánsabb elöl. Csak az indexelt cikkekben (make index)."""
+    with repo.connect() as conn:
+        host = parse_host(domain) if domain else None
+        try:
+            items, total = repo.search_articles(conn, q.strip(), limit, offset, host)
+        except SearchError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+
+@api.get("/articles/{article_id}/similar", response_model=list[SimilarArticle])
+def similar_articles(article_id: int, limit: int = Query(20, ge=1, le=100)) -> list[dict]:
+    """A cikkhez hasonló cikkek (± egy héten belül megjelentek) az article_similarities táblából (make similar)."""
+    with repo.connect() as conn:
+        return repo.similar_articles(conn, article_id, limit)
+
+
+@api.post("/articles/{article_id}/similar", response_model=list[SimilarArticle])
+def find_similar_articles(article_id: int, limit: int = Query(20, ge=1, le=100)) -> list[dict]:
+    """A cikk (újra)indexelése, ha szükséges, és a hasonló cikkeinek újbóli megkeresése."""
+    with repo.connect() as conn:
+        try:
+            repo.refresh_article_similarities(conn, article_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except SearchError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return repo.similar_articles(conn, article_id, limit)
 
 
 @api.get("/domains/{domain}/articles", response_model=ArticlePage)

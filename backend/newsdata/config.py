@@ -9,6 +9,12 @@ FACES_DIR = Path(os.environ.get("FACES_DIR", PROJECT_ROOT / "data" / "faces"))  
 PERSON_IMAGES_DIR = Path(os.environ.get("PERSON_IMAGES_DIR", PROJECT_ROOT / "data" / "persons"))  # személyek képei
 MODELS_DIR = Path(os.environ.get("MODELS_DIR", PROJECT_ROOT / "data" / "models"))  # letöltött modellek
 
+ES_URL = os.environ.get("ES_URL", "http://localhost:9200")  # Elasticsearch
+ES_INDEX = os.environ.get("ES_INDEX", "articles")
+SIMILARITY_WINDOW_DAYS = int(os.environ.get("SIMILARITY_WINDOW_DAYS", "7"))  # ± ennyi napon belül hasonlítunk
+SIMILARITY_MAX = int(os.environ.get("SIMILARITY_MAX", "20"))  # cikkenként legfeljebb ennyi hasonló cikk
+SIMILARITY_MIN_SCORE = float(os.environ.get("SIMILARITY_MIN_SCORE", "10"))  # ennél kisebb pontszám nem számít
+
 TIMEOUT = 5  # másodperc
 IMAGE_TIMEOUT = 15  # képletöltés, másodperc
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
