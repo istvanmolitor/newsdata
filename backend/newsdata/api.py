@@ -10,6 +10,7 @@ from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from . import repository as repo
@@ -136,11 +137,25 @@ class FeedImports(BaseModel):
     download_started: bool
 
 
+class ImageFace(BaseModel):
+    id: int  # az arckép: GET /api/faces/{id}.jpg
+    x: int
+    y: int
+    width: int
+    height: int
+    score: float
+
+
 class ArticleImage(BaseModel):
+    id: int
     url: str
     caption: str | None
     alt: str | None
     is_main: bool
+    has_face: bool | None  # None: még nem vizsgáltuk, vagy a vizsgálat hibára futott (face_error)
+    faces_checked_at: datetime | None
+    face_error: str | None
+    faces: list[ImageFace]
 
 
 class ArticleSummary(BaseModel):
@@ -172,6 +187,35 @@ class ArticlePage(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class ImageListItem(BaseModel):
+    id: int
+    url: str
+    caption: str | None
+    alt: str | None
+    is_main: bool
+    has_face: bool | None
+    faces_checked_at: datetime | None
+    face_error: str | None
+    face_ids: list[int]  # az arcképek: GET /api/faces/{id}.jpg, a magabiztosabb elöl
+    article_id: int
+    article_title: str
+    published_at: datetime | None
+    domain: str
+
+
+class ImagePage(BaseModel):
+    items: list[ImageListItem]
+    total: int
+    limit: int
+    offset: int
+
+
+class FaceDetectResult(BaseModel):
+    with_face: int  # képek, amelyeken van arc
+    without_face: int
+    failed: int
 
 
 class ParseResult(BaseModel):
@@ -438,6 +482,54 @@ def parse_link(link_id: int) -> dict:
         if article_id is None:
             raise HTTPException(status_code=422, detail="A link nem cikk (típusa vagy a tartalma alapján)")
         return repo.get_article(conn, article_id)
+
+
+@api.get("/images", response_model=ImagePage)
+def list_images(
+    domain: str | None = None,
+    q: str | None = Query(None, description="Keresés a képaláírásban, az alt szövegben és a cikk címében"),
+    face: Literal["yes", "no", "unchecked", "error"] | None = Query(
+        None, description="yes: van rajta arc, no: nincs, unchecked: még nem vizsgált, error: a vizsgálat hibás"
+    ),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+) -> dict:
+    """A cikkek képei, a legfrissebb cikkéi elöl."""
+    with repo.connect() as conn:
+        domain_id = require_domain(conn, domain) if domain else None
+        items, total = repo.list_images(conn, limit, offset, domain_id, (q or "").strip() or None, face)
+    return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+
+@api.post("/articles/{article_id}/faces", response_model=Article)
+def detect_article_faces(article_id: int) -> dict:
+    """A cikk összes képének (újbóli) arcfelismerése."""
+    with repo.connect() as conn:
+        article = repo.get_article(conn, article_id)
+        if not article:
+            raise HTTPException(status_code=404, detail=f"Ismeretlen cikk: {article_id}")
+        for image in article["images"]:
+            with conn.transaction():
+                repo.detect_image_faces(conn, image["id"])
+        return repo.get_article(conn, article_id)
+
+
+@api.post("/domains/{domain}/faces", response_model=FaceDetectResult)
+def detect_domain_faces(domain: str, limit: int = Query(200, ge=1, le=5000), recheck: bool = False) -> dict:
+    """A domain még nem vizsgált (recheck=true esetén az összes) képének arcfelismerése."""
+    with repo.connect() as conn:
+        with_face, without_face, failed = repo.detect_pending_faces(conn, limit, require_domain(conn, domain), recheck)
+    return {"with_face": with_face, "without_face": without_face, "failed": failed}
+
+
+@api.get("/faces/{face_id}.jpg", response_class=FileResponse)
+def face_image(face_id: int) -> FileResponse:
+    """Egy kivágott arckép."""
+    with repo.connect() as conn:
+        path = repo.face_file(conn, face_id)
+    if not path or not path.is_file():
+        raise HTTPException(status_code=404, detail=f"Ismeretlen arckép: {face_id}")
+    return FileResponse(path, media_type="image/jpeg")
 
 
 app.include_router(api)

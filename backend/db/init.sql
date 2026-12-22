@@ -75,3 +75,26 @@ CREATE TABLE IF NOT EXISTS article_images (
     position   INTEGER NOT NULL,                -- sorrend a cikkben, 0-tól
     UNIQUE (article_id, url)
 );
+
+-- Arcfelismerés: NULL, amíg a képet nem vizsgáltuk (vagy a vizsgálat hibára futott, lásd face_error)
+ALTER TABLE article_images ADD COLUMN IF NOT EXISTS has_face BOOLEAN;
+ALTER TABLE article_images ADD COLUMN IF NOT EXISTS faces_checked_at TIMESTAMPTZ;  -- az utolsó vizsgálat ideje
+ALTER TABLE article_images ADD COLUMN IF NOT EXISTS face_error TEXT;               -- NULL, ha sikeres volt
+
+-- A még nem vizsgált képek gyors lekérdezéséhez
+CREATE INDEX IF NOT EXISTS article_images_unchecked_idx ON article_images (id) WHERE faces_checked_at IS NULL;
+
+-- A képeken talált arcok; a kivágott arcképek a data/faces mappába kerülnek
+CREATE TABLE IF NOT EXISTS image_faces (
+    id         BIGSERIAL PRIMARY KEY,
+    image_id   BIGINT NOT NULL REFERENCES article_images (id) ON DELETE CASCADE,
+    file_path  TEXT NOT NULL,          -- data/faces-hez képest relatív útvonal
+    x          INTEGER NOT NULL,       -- az arc befoglaló téglalapja az eredeti képen, pixelben
+    y          INTEGER NOT NULL,
+    width      INTEGER NOT NULL,
+    height     INTEGER NOT NULL,
+    score      REAL NOT NULL,          -- a detektor magabiztossága (0–1)
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS image_faces_image_idx ON image_faces (image_id);

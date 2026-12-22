@@ -9,7 +9,7 @@ WEB_PORT ?= 5173
 
 .PHONY: help install install-backend install-frontend db db-stop db-logs start \
         backend frontend dev build clean add download save feed-add feeds \
-        parse reclassify parsers
+        parse reclassify faces parsers
 
 help: ## Elérhető parancsok listája
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
@@ -102,6 +102,9 @@ parse: ## Letöltött cikkek feldolgozása: make parse [LIMIT=1000] [DOMAIN=inde
 
 reclassify: ## A page típusú linkek típusának újbóli megállapítása: make reclassify [DOMAIN=index.hu]
 	cd backend && $(VPY) -m newsdata.cli reclassify $(if $(DOMAIN),-d $(DOMAIN))
+
+faces: ## Arcfelismerés a cikkek képein: make faces [LIMIT=1000] [DOMAIN=index.hu] [RECHECK=1]
+	cd backend && $(VPY) -m newsdata.cli faces $(or $(LIMIT),1000) $(if $(DOMAIN),-d $(DOMAIN)) $(if $(RECHECK),--recheck)
 
 parsers: ## A regisztrált domain parserek listája
 	cd backend && $(VPY) -m newsdata.cli parsers

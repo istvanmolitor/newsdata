@@ -13,6 +13,8 @@
   - `db/init.sql` – séma (a backend és a CLI induláskor lefuttatja, így az új táblák meglévő adatbázisban is létrejönnek)
 - `frontend/` – Vue 3 + Vite
 - `data/html/` – letöltött oldalak
+- `data/faces/` – a cikkek képeiről kivágott arcképek (`<domain slug>/<kép id / 1000>/<kép id>_<n>.jpg`)
+- `data/models/` – az arcfelismerő modell (első használatkor letöltődik)
 
 ## Indítás
 
@@ -33,6 +35,7 @@ make feed-add DOMAIN=index.hu URL=https://index.hu/24ora/rss/   # RSS csatorna r
 make feeds [DOMAIN=index.hu] [DOWNLOAD=1]                       # csatornák lekérése, linkek felvétele
 make parse [LIMIT=1000] [DOMAIN=index.hu] [REPARSE=1]           # letöltött cikkek feldolgozása az articles táblába
 make reclassify [DOMAIN=index.hu]                               # a "page" linkek típusának újbóli megállapítása
+make faces [LIMIT=1000] [DOMAIN=index.hu] [RECHECK=1]           # arcfelismerés a cikkek képein
 make parsers                                                    # regisztrált domain parserek
 ```
 
@@ -44,6 +47,15 @@ az URL-ből állapítja meg (`BaseParser.link_type`), az RSS csatornák elemei a
 Letöltés után az `article` linkeket (és azokat a `page` linkeket, amelyek HTML-je cikknek bizonyul:
 `og:type=article` vagy NewsArticle JSON-LD) a domain parsere `ArticleDTO`-vá alakítja; ez az `articles`
 táblába, a képek linkjei az `article_images` táblába kerülnek. A már letöltött linkeket a `make parse` dolgozza fel.
+
+## Arcfelismerés
+
+A `make faces` letölti a még nem vizsgált képeket, és megkeresi rajtuk az arcokat (OpenCV YuNet detektor,
+`newsdata/faces.py`). Az eredmény az `article_images.has_face` mezőbe kerül (`NULL`: még nem vizsgált, vagy a kép
+nem tölthető le / nem dekódolható, ilyenkor a hiba a `face_error` mezőben). A talált arcok befoglaló téglalapja és
+a detektor magabiztossága az `image_faces` táblába, a kivágott arcképek a `data/faces/` mappába kerülnek.
+Az érzékenység a `FACE_SCORE_THRESHOLD` env változóval állítható (alapból 0.8). Újrafeldolgozáskor a cikkben
+megmaradó képek eredménye megmarad, az eltűnt képek arcképei törlődnek.
 
 Új domain parsere: egy új modul a `backend/newsdata/parsers/` mappában, benne egy `BaseParser`
 leszármazott `domains = ("pelda.hu",)` attribútummal és szelektorokkal (`content_selector`,
@@ -64,6 +76,10 @@ metódusokkal. A parser automatikusan regisztrálódik.
 | GET | `/api/articles/{id}` | egy cikk szöveggel és képekkel |
 | GET | `/api/domains/{domain}/articles` | a domain cikkei |
 | POST | `/api/domains/{domain}/articles/parse?reparse=` | a domain letöltött cikkeinek feldolgozása |
+| GET | `/api/images?domain=&q=&face=&limit=&offset=` | a cikkek képei; `q`: képaláírás, alt, cikkcím; `face`: `yes`, `no`, `unchecked`, `error` |
+| POST | `/api/articles/{id}/faces` | a cikk képeinek (újbóli) arcfelismerése |
+| POST | `/api/domains/{domain}/faces?limit=&recheck=` | a domain még nem vizsgált képeinek arcfelismerése |
+| GET | `/api/faces/{id}.jpg` | egy kivágott arckép |
 | GET | `/api/parsers` | regisztrált domain parserek |
 | GET | `/api/feeds` | az összes RSS csatorna |
 | GET | `/api/domains/{domain}/feeds` | a domain csatornái |

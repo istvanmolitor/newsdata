@@ -122,6 +122,18 @@ def cmd_reclassify(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_faces(args: argparse.Namespace) -> int:
+    with repo.connect() as conn:
+        try:
+            domain_id = find_domain_id(conn, args.domain)
+        except LookupError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        with_face, without_face, failed = repo.detect_pending_faces(conn, args.limit, domain_id, args.recheck)
+    print(f"Arcfelismerés: {with_face} képen van arc, {without_face} képen nincs, {failed} hibás")
+    return 0 if failed == 0 else 1
+
+
 def cmd_parsers(_: argparse.Namespace) -> int:
     for host, name in registered_parsers().items():
         print(f"{host:30} {name}")
@@ -167,6 +179,12 @@ def main() -> int:
     reclassify = subparsers.add_parser("reclassify", help="A page típusú linkek típusának újbóli megállapítása")
     reclassify.add_argument("-d", "--domain", help="Csak ennek a domainnek a linkjei")
     reclassify.set_defaults(func=cmd_reclassify)
+
+    faces = subparsers.add_parser("faces", help="Arcfelismerés a cikkek képein, az arcképek a data/faces mappába")
+    faces.add_argument("limit", type=int, nargs="?", default=1000, help="Legfeljebb ennyi képet vizsgál")
+    faces.add_argument("-d", "--domain", help="Csak ennek a domainnek a képei")
+    faces.add_argument("--recheck", action="store_true", help="A már vizsgált képeket is újra vizsgálja")
+    faces.set_defaults(func=cmd_faces)
 
     parsers = subparsers.add_parser("parsers", help="A regisztrált domain parserek listája")
     parsers.set_defaults(func=cmd_parsers)

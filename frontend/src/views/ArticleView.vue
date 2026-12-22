@@ -10,9 +10,12 @@ const article = ref(null)
 const error = ref('')
 const loading = ref(false)
 const reparsing = ref(false)
+const detecting = ref(false)
 
 const mainImage = computed(() => article.value?.images.find((i) => i.is_main))
 const bodyImages = computed(() => article.value?.images.filter((i) => !i.is_main) ?? [])
+const faces = computed(() => article.value?.images.flatMap((i) => i.faces) ?? [])
+const unchecked = computed(() => article.value?.images.filter((i) => !i.faces_checked_at).length ?? 0)
 const paragraphs = computed(() => (article.value?.content ?? '').split(/\n{2,}/).filter(Boolean))
 
 async function load() {
@@ -36,6 +39,18 @@ async function reparse() {
     error.value = e.message
   } finally {
     reparsing.value = false
+  }
+}
+
+async function detectFaces() {
+  detecting.value = true
+  error.value = ''
+  try {
+    article.value = await api.detectFaces(article.value.id)
+  } catch (e) {
+    error.value = e.message
+  } finally {
+    detecting.value = false
   }
 }
 
@@ -90,6 +105,21 @@ watch(() => props.id, load, { immediate: true })
       </div>
     </section>
 
+    <section v-if="faces.length">
+      <h2>Arcok ({{ faces.length }})</h2>
+      <div class="face-grid">
+        <img
+          v-for="f in faces"
+          :key="f.id"
+          :src="api.faceUrl(f.id)"
+          :title="`magabiztosság: ${Math.round(f.score * 100)}%`"
+          loading="lazy"
+          alt=""
+        />
+      </div>
+    </section>
+    <p v-else-if="article.images.length && !unchecked" class="muted">A képeken nincs arc.</p>
+
     <p v-if="article.tags.length" class="tags">
       <span v-for="t in article.tags" :key="t" class="badge">{{ t }}</span>
     </p>
@@ -106,6 +136,9 @@ watch(() => props.id, load, { immediate: true })
     </dl>
     <button class="secondary" :disabled="reparsing" @click="reparse">
       {{ reparsing ? 'Feldolgozás…' : 'Újrafeldolgozás' }}
+    </button>
+    <button v-if="article.images.length" class="secondary" :disabled="detecting" @click="detectFaces">
+      {{ detecting ? 'Arcfelismerés…' : unchecked ? 'Arcfelismerés' : 'Arcfelismerés újra' }}
     </button>
   </article>
 </template>

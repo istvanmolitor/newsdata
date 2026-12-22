@@ -7,7 +7,8 @@ from pathlib import Path
 import psycopg
 from psycopg.rows import dict_row
 
-from .config import DATABASE_URL, HTML_DIR, MAX_ATTEMPTS, PROJECT_ROOT
+from .config import DATABASE_URL, FACES_DIR, HTML_DIR, MAX_ATTEMPTS, PROJECT_ROOT
+from .faces import FaceError, detect_faces_in_url
 from .feeds import fetch_feed
 from .parsers import ArticleDTO, LinkType, ParseError, get_parser
 from .scraper import domain_host, save_html, slugify, validate_url
@@ -75,7 +76,7 @@ def get_or_create_domain(conn: psycopg.Connection, host: str) -> tuple[int, str,
 
 def delete_domain(conn: psycopg.Connection, domain_id: int) -> int:
     """Törli a domaint a linkjeivel és csatornáival együtt, valamint a letöltött HTML fájljait
-    (data/html/<slug>). Visszaadja a törölt linkek számát."""
+    (data/html/<slug>) és az arcképeit (data/faces/<slug>). Visszaadja a törölt linkek számát."""
     with conn.transaction():
         row = conn.execute("SELECT slug FROM domains WHERE id = %s FOR UPDATE", (domain_id,)).fetchone()
         if not row:
@@ -84,9 +85,10 @@ def delete_domain(conn: psycopg.Connection, domain_id: int) -> int:
         deleted = conn.execute("DELETE FROM links WHERE domain_id = %s", (domain_id,)).rowcount
         conn.execute("DELETE FROM domains WHERE id = %s", (domain_id,))  # a feeds ON DELETE CASCADE
 
-    folder = (HTML_DIR / slug).resolve()
-    if slug and folder.parent == HTML_DIR.resolve() and folder.is_dir():
-        shutil.rmtree(folder)
+    for base in (HTML_DIR, FACES_DIR):
+        folder = (base / slug).resolve()
+        if slug and folder.parent == base.resolve() and folder.is_dir():
+            shutil.rmtree(folder)
     return deleted
 
 
@@ -430,15 +432,34 @@ def save_article(conn: psycopg.Connection, link_id: int, domain_id: int, article
                 "parser": parser,
             },
         ).fetchone()[0]
-        conn.execute("DELETE FROM article_images WHERE article_id = %s", (article_id,))
+        # A megmaradó képek sorát frissítjük (így az arcfelismerés eredménye megmarad), a cikkből
+        # eltűnt képeket az arcaikkal együtt töröljük
+        removed_faces = [
+            r[0]
+            for r in conn.execute(
+                """
+                SELECT f.file_path FROM image_faces f JOIN article_images i ON i.id = f.image_id
+                WHERE i.article_id = %s AND NOT (i.url = ANY(%s))
+                """,
+                (article_id, [i.url for i in article.images]),
+            )
+        ]
+        conn.execute(
+            "DELETE FROM article_images WHERE article_id = %s AND NOT (url = ANY(%s))",
+            (article_id, [i.url for i in article.images]),
+        )
         with conn.cursor() as cur:
             cur.executemany(
                 """
                 INSERT INTO article_images (article_id, url, caption, alt, is_main, position)
                 VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (article_id, url) DO UPDATE SET
+                    caption = EXCLUDED.caption, alt = EXCLUDED.alt, is_main = EXCLUDED.is_main,
+                    position = EXCLUDED.position
                 """,
                 [(article_id, i.url, i.caption, i.alt, i.is_main, pos) for pos, i in enumerate(article.images)],
             )
+    remove_face_files(removed_faces)
     return article_id
 
 
@@ -544,7 +565,176 @@ def get_article(conn: psycopg.Connection, article_id: int) -> dict | None:
     ).fetchone()
     if article:
         article["images"] = cur.execute(
-            "SELECT url, caption, alt, is_main FROM article_images WHERE article_id = %s ORDER BY position",
+            """
+            SELECT i.id, i.url, i.caption, i.alt, i.is_main, i.has_face, i.faces_checked_at, i.face_error,
+                   COALESCE(
+                       (SELECT json_agg(json_build_object('id', f.id, 'x', f.x, 'y', f.y, 'width', f.width,
+                                                          'height', f.height, 'score', f.score)
+                                        ORDER BY f.score DESC)
+                        FROM image_faces f WHERE f.image_id = i.id),
+                       '[]'
+                   ) AS faces
+            FROM article_images i WHERE i.article_id = %s ORDER BY i.position
+            """,
             (article_id,),
         ).fetchall()
     return article
+
+
+IMAGE_FACE_FILTERS = {
+    "yes": "i.has_face",
+    "no": "NOT i.has_face",
+    "unchecked": "i.faces_checked_at IS NULL",
+    "error": "i.face_error IS NOT NULL",
+}
+
+
+def list_images(
+    conn: psycopg.Connection,
+    limit: int,
+    offset: int,
+    domain_id: int | None = None,
+    q: str | None = None,
+    face: str | None = None,
+) -> tuple[list[dict], int]:
+    """A cikkek képei a legfrissebb cikkéi elöl, opcionálisan domainre, szövegre (képaláírás, alt szöveg,
+    cikkcím) és az arcfelismerés eredményére (IMAGE_FACE_FILTERS) szűrve.
+
+    Visszaadja: (képek, összes darabszám a szűrés után).
+    """
+    where = "(%(domain_id)s::bigint IS NULL OR a.domain_id = %(domain_id)s)"
+    if q:
+        where += " AND (i.caption ILIKE %(q)s OR i.alt ILIKE %(q)s OR a.title ILIKE %(q)s)"
+    if face:
+        where += f" AND {IMAGE_FACE_FILTERS[face]}"
+    params = {"domain_id": domain_id, "q": f"%{q}%" if q else None, "limit": limit, "offset": offset}
+    cur = conn.cursor(row_factory=dict_row)
+    total = cur.execute(
+        f"SELECT count(*) AS n FROM article_images i JOIN articles a ON a.id = i.article_id WHERE {where}", params
+    ).fetchone()["n"]
+    rows = cur.execute(
+        f"""
+        SELECT i.id, i.url, i.caption, i.alt, i.is_main, i.has_face, i.faces_checked_at, i.face_error,
+               a.id AS article_id, a.title AS article_title, a.published_at, d.host AS domain,
+               COALESCE((SELECT array_agg(f.id ORDER BY f.score DESC) FROM image_faces f WHERE f.image_id = i.id),
+                        '{{}}') AS face_ids
+        FROM article_images i
+        JOIN articles a ON a.id = i.article_id
+        JOIN domains d ON d.id = a.domain_id
+        WHERE {where}
+        ORDER BY a.published_at DESC NULLS LAST, a.id DESC, i.position
+        LIMIT %(limit)s OFFSET %(offset)s
+        """,
+        params,
+    ).fetchall()
+    return rows, total
+
+
+# --- Arcfelismerés -----------------------------------------------------------
+
+
+def remove_face_files(paths: list[str]) -> None:
+    for rel in paths:
+        try:
+            (FACES_DIR / rel).unlink(missing_ok=True)
+        except OSError as exc:
+            log.warning("Az arckép nem törölhető: %s (%s)", rel, exc)
+
+
+def face_file(conn: psycopg.Connection, face_id: int) -> Path | None:
+    """Az arckép fájlja, vagy None, ha nincs ilyen arc."""
+    row = conn.execute("SELECT file_path FROM image_faces WHERE id = %s", (face_id,)).fetchone()
+    return FACES_DIR / row[0] if row else None
+
+
+def detect_image_faces(conn: psycopg.Connection, image_id: int) -> int | None:
+    """Letölti a képet, megkeresi rajta az arcokat, a kivágott arcképeket a data/faces/<domain slug>/
+    mappába menti, és frissíti az article_images.has_face mezőt és az image_faces táblát.
+
+    Visszaadja a talált arcok számát, vagy None-t, ha a kép nem tölthető le / nem dekódolható.
+    LookupError, ha nincs ilyen kép.
+    """
+    row = conn.execute(
+        """
+        SELECT i.url, d.slug FROM article_images i
+        JOIN articles a ON a.id = i.article_id JOIN domains d ON d.id = a.domain_id
+        WHERE i.id = %s
+        """,
+        (image_id,),
+    ).fetchone()
+    if not row:
+        raise LookupError(f"Ismeretlen kép: {image_id}")
+    url, slug = row
+
+    try:
+        faces = detect_faces_in_url(url)
+    except FaceError as exc:
+        conn.execute(
+            "UPDATE article_images SET has_face = NULL, faces_checked_at = now(), face_error = %s WHERE id = %s",
+            (str(exc), image_id),
+        )
+        log.warning("HIBA  arcfelismerés %s: %s", url, exc)
+        return None
+
+    old_files = [r[0] for r in conn.execute("SELECT file_path FROM image_faces WHERE image_id = %s", (image_id,))]
+    written: list[str] = []
+    try:
+        with conn.transaction():
+            conn.execute("DELETE FROM image_faces WHERE image_id = %s", (image_id,))
+            for n, face in enumerate(faces):
+                rel = f"{slug}/{image_id // 1000}/{image_id}_{n}.jpg"
+                target = FACES_DIR / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(face.jpeg)
+                written.append(rel)
+                conn.execute(
+                    """
+                    INSERT INTO image_faces (image_id, file_path, x, y, width, height, score)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (image_id, rel, face.x, face.y, face.width, face.height, face.score),
+                )
+            conn.execute(
+                "UPDATE article_images SET has_face = %s, faces_checked_at = now(), face_error = NULL WHERE id = %s",
+                (bool(faces), image_id),
+            )
+    except Exception:
+        remove_face_files([p for p in written if p not in old_files])
+        raise
+    remove_face_files([p for p in old_files if p not in written])
+    log.info("OK    %d arc: %s", len(faces), url)
+    return len(faces)
+
+
+def detect_pending_faces(
+    conn: psycopg.Connection, limit: int, domain_id: int | None = None, recheck: bool = False
+) -> tuple[int, int, int]:
+    """A még nem vizsgált (recheck esetén az összes) kép arcfelismerése.
+
+    Visszaadja: (arcot tartalmazó képek, arc nélküli képek, hibás képek).
+    """
+    rows = conn.execute(
+        """
+        SELECT i.id FROM article_images i JOIN articles a ON a.id = i.article_id
+        WHERE (%(recheck)s OR i.faces_checked_at IS NULL)
+          AND (%(domain_id)s::bigint IS NULL OR a.domain_id = %(domain_id)s)
+        ORDER BY i.id
+        LIMIT %(limit)s
+        """,
+        {"recheck": recheck, "domain_id": domain_id, "limit": limit},
+    ).fetchall()
+    with_face = without_face = failed = 0
+    for (image_id,) in rows:
+        try:
+            with conn.transaction():  # képenként véglegesítünk
+                n = detect_image_faces(conn, image_id)
+        except Exception as exc:
+            log.warning("HIBA  arcfelismerés, kép %s: %s", image_id, exc)
+            n = None
+        if n is None:
+            failed += 1
+        elif n:
+            with_face += 1
+        else:
+            without_face += 1
+    return with_face, without_face, failed

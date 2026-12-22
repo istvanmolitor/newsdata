@@ -32,8 +32,17 @@ export const api = {
     if (q) params.set('q', q)
     return request(`/articles?${params}`)
   },
+  listImages: ({ domain, q, face, limit, offset }) => {
+    const params = new URLSearchParams({ limit, offset })
+    if (domain) params.set('domain', domain)
+    if (q) params.set('q', q)
+    if (face) params.set('face', face)
+    return request(`/images?${params}`)
+  },
   getArticle: (id) => request(`/articles/${id}`),
   parseLink: (linkId) => request(`/links/${linkId}/parse`, { method: 'POST' }),
+  detectFaces: (articleId) => request(`/articles/${articleId}/faces`, { method: 'POST' }),
+  faceUrl: (faceId) => `/api/faces/${faceId}.jpg`,
   parseDomainArticles: (host, reparse = false) =>
     request(`/domains/${encodeURIComponent(host)}/articles/parse?reparse=${reparse}`, { method: 'POST' }),
   listFeeds: (host) => request(host ? `/domains/${encodeURIComponent(host)}/feeds` : '/feeds'),
