@@ -10,11 +10,12 @@ from typing import Literal
 
 from fastapi import APIRouter, BackgroundTasks, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 from . import repository as repo
 from .config import CORS_ORIGINS
+from .nlp import NlpError
 from .parsers import LinkType, ParseError, registered_parsers
 from .scraper import normalize_host, validate_url
 
@@ -174,12 +175,75 @@ class ArticleSummary(BaseModel):
     parsed_at: datetime
 
 
+class NlpEntity(BaseModel):
+    text: str
+    lemma: str  # szótári alak (Belgrádtól -> Belgrád)
+    label: str  # PER, LOC, ORG, MISC
+    start: int  # karakterpozíció a cikk szövegében (GET /api/articles/{id}/text)
+    end: int
+    start_token: int
+    end_token: int
+
+
+NlpStatus = Literal["done", "skipped", "error"]
+
+
 class Article(ArticleSummary):
     content: str | None
     modified_at: datetime | None
     tags: list[str]
     language: str | None
     images: list[ArticleImage]
+    nlp_status: NlpStatus | None  # None: még nem elemeztük; skipped: nem magyar nyelvű
+    nlp_at: datetime | None
+    nlp_error: str | None
+    nlp_model: str | None
+    sentence_count: int | None
+    word_count: int | None  # írásjelek nélkül
+    entities: list[NlpEntity]
+
+
+class NlpToken(BaseModel):
+    i: int  # sorszám a dokumentumban (a szóköz/sortörés tokenek kimaradnak)
+    text: str
+    start: int  # karakterpozíció a szövegben
+    lemma: str
+    pos: str  # UD szófaj
+    tag: str
+    morph: str  # pl. Case=Ine|Number=Sing
+    dep: str  # függőségi viszony
+    head: int  # a fej token sorszáma (i)
+    sent: int | None  # a mondat sorszáma
+    is_stop: bool
+    ent: str | None  # az entitás típusa, ha a token egy entitás része
+
+
+class NlpSentence(BaseModel):
+    start: int
+    end: int
+
+
+class NlpResult(BaseModel):
+    model: str
+    sentences: list[NlpSentence]
+    tokens: list[NlpToken]
+    entities: list[NlpEntity]
+
+
+class ArticleNlp(BaseModel):
+    id: int
+    language: str | None
+    text: str  # az elemzett szöveg: cím, lead, törzs, üres sorral elválasztva
+    nlp_status: NlpStatus | None
+    nlp_at: datetime | None
+    nlp_error: str | None
+    nlp: NlpResult | None
+
+
+class NlpRunResult(BaseModel):
+    analyzed: int
+    skipped: int  # nem magyar nyelvű
+    failed: int
 
 
 class ArticlePage(BaseModel):
@@ -520,6 +584,50 @@ def detect_domain_faces(domain: str, limit: int = Query(200, ge=1, le=5000), rec
     with repo.connect() as conn:
         with_face, without_face, failed = repo.detect_pending_faces(conn, limit, require_domain(conn, domain), recheck)
     return {"with_face": with_face, "without_face": without_face, "failed": failed}
+
+
+@api.get("/articles/{article_id}/text", response_class=PlainTextResponse)
+def article_text(article_id: int) -> str:
+    """A cikk sima szövege: cím, lead és törzs, üres sorral elválasztva."""
+    with repo.connect() as conn:
+        text = repo.article_text(conn, article_id)
+    if text is None:
+        raise HTTPException(status_code=404, detail=f"Ismeretlen cikk: {article_id}")
+    return text
+
+
+@api.get("/articles/{article_id}/nlp", response_model=ArticleNlp)
+def get_article_nlp(article_id: int) -> dict:
+    """A cikk szövege és a nyelvi elemzés teljes eredménye (mondatok, tokenek, entitások)."""
+    with repo.connect() as conn:
+        result = repo.article_nlp(conn, article_id)
+    if not result:
+        raise HTTPException(status_code=404, detail=f"Ismeretlen cikk: {article_id}")
+    return result
+
+
+@api.post("/articles/{article_id}/nlp", response_model=Article)
+def analyze_article(article_id: int) -> dict:
+    """A cikk (újbóli) nyelvi elemzése a HuSpaCy-vel, ha magyar nyelvű."""
+    with repo.connect() as conn:
+        try:
+            repo.analyze_article(conn, article_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except NlpError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return repo.get_article(conn, article_id)
+
+
+@api.post("/domains/{domain}/nlp", response_model=NlpRunResult)
+def analyze_domain_articles(domain: str, limit: int = Query(200, ge=1, le=5000), reanalyze: bool = False) -> dict:
+    """A domain még nem elemzett (reanalyze=true esetén az összes) cikkének nyelvi elemzése."""
+    with repo.connect() as conn:
+        try:
+            analyzed, skipped, failed = repo.analyze_pending(conn, limit, require_domain(conn, domain), reanalyze)
+        except NlpError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"analyzed": analyzed, "skipped": skipped, "failed": failed}
 
 
 @api.get("/faces/{face_id}.jpg", response_class=FileResponse)

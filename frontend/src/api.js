@@ -43,6 +43,8 @@ export const api = {
   parseLink: (linkId) => request(`/links/${linkId}/parse`, { method: 'POST' }),
   detectFaces: (articleId) => request(`/articles/${articleId}/faces`, { method: 'POST' }),
   faceUrl: (faceId) => `/api/faces/${faceId}.jpg`,
+  analyzeArticle: (articleId) => request(`/articles/${articleId}/nlp`, { method: 'POST' }),
+  articleTextUrl: (articleId) => `/api/articles/${articleId}/text`,
   parseDomainArticles: (host, reparse = false) =>
     request(`/domains/${encodeURIComponent(host)}/articles/parse?reparse=${reparse}`, { method: 'POST' }),
   listFeeds: (host) => request(host ? `/domains/${encodeURIComponent(host)}/feeds` : '/feeds'),

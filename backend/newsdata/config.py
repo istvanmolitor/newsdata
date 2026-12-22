@@ -13,6 +13,7 @@ IMAGE_TIMEOUT = 15  # képletöltés, másodperc
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 FACE_SCORE_THRESHOLD = float(os.environ.get("FACE_SCORE_THRESHOLD", "0.8"))  # ennél gyengébb találat nem arc
 FACE_MIN_SIZE = 32  # pixel, az ennél kisebb arcokat (háttérben álló tömeg stb.) nem vesszük figyelembe
+NLP_MODEL = os.environ.get("NLP_MODEL", "hu_core_news_md")  # HuSpaCy modell (pip csomag), lásd make install-nlp
 MAX_ATTEMPTS = 3  # ennyi sikertelen próbálkozás után a linket nem próbáljuk újra
 USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"
 

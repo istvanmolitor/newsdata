@@ -8,6 +8,7 @@ import logging
 import sys
 
 from . import repository as repo
+from .nlp import NlpError
 from .parsers import LINK_TYPES, registered_parsers
 from .scraper import normalize_host, validate_url
 
@@ -134,6 +135,18 @@ def cmd_faces(args: argparse.Namespace) -> int:
     return 0 if failed == 0 else 1
 
 
+def cmd_nlp(args: argparse.Namespace) -> int:
+    with repo.connect() as conn:
+        try:
+            domain_id = find_domain_id(conn, args.domain)
+            analyzed, skipped, failed = repo.analyze_pending(conn, args.limit, domain_id, args.reanalyze)
+        except (LookupError, NlpError) as exc:
+            print(exc, file=sys.stderr)
+            return 1
+    print(f"Nyelvi elemzés: {analyzed} cikk elemezve, {skipped} nem magyar, {failed} hibás")
+    return 0 if failed == 0 else 1
+
+
 def cmd_parsers(_: argparse.Namespace) -> int:
     for host, name in registered_parsers().items():
         print(f"{host:30} {name}")
@@ -185,6 +198,12 @@ def main() -> int:
     faces.add_argument("-d", "--domain", help="Csak ennek a domainnek a képei")
     faces.add_argument("--recheck", action="store_true", help="A már vizsgált képeket is újra vizsgálja")
     faces.set_defaults(func=cmd_faces)
+
+    nlp = subparsers.add_parser("nlp", help="A magyar cikkek nyelvi elemzése (HuSpaCy), az eredmény az articles.nlp mezőbe")
+    nlp.add_argument("limit", type=int, nargs="?", default=1000, help="Legfeljebb ennyi cikket elemez")
+    nlp.add_argument("-d", "--domain", help="Csak ennek a domainnek a cikkei")
+    nlp.add_argument("--reanalyze", action="store_true", help="A már elemzett cikkeket is újra elemzi")
+    nlp.set_defaults(func=cmd_nlp)
 
     parsers = subparsers.add_parser("parsers", help="A regisztrált domain parserek listája")
     parsers.set_defaults(func=cmd_parsers)

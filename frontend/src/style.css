@@ -153,3 +153,11 @@ figcaption { color: var(--muted); font-size: 0.82rem; margin-top: 0.35rem; }
 .article-info { display: grid; grid-template-columns: max-content 1fr; gap: 0.3rem 1rem; font-size: 0.88rem; margin: 1rem 0; }
 .article-info dt { color: var(--muted); }
 .article-info dd { margin: 0; }
+
+/* Szövegelemzés: megnevezett entitások */
+.entity-group h3 { font-size: 0.9rem; margin: 1rem 0 0; color: var(--muted); font-weight: 600; }
+.entity-group .tags { margin: 0.4rem 0 0; }
+.tags .badge.entity-PER { background: #e0e7ff; color: #3730a3; }
+.tags .badge.entity-ORG { background: #fef3c7; color: #92400e; }
+.tags .badge.entity-LOC { background: #dcfce7; color: #166534; }
+.tags .badge .count { margin-left: 0.35rem; opacity: 0.65; font-size: 0.72rem; }

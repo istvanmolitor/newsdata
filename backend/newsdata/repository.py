@@ -6,10 +6,12 @@ from pathlib import Path
 
 import psycopg
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 from .config import DATABASE_URL, FACES_DIR, HTML_DIR, MAX_ATTEMPTS, PROJECT_ROOT
 from .faces import FaceError, detect_faces_in_url
 from .feeds import fetch_feed
+from .nlp import NlpError, analyze, is_hungarian
 from .parsers import ArticleDTO, LinkType, ParseError, get_parser
 from .scraper import domain_host, save_html, slugify, validate_url
 
@@ -403,6 +405,7 @@ def parse_link(conn: psycopg.Connection, link_id: int) -> int | None:
 def save_article(conn: psycopg.Connection, link_id: int, domain_id: int, article: ArticleDTO, parser: str) -> int:
     """Elmenti (vagy felülírja) a link cikkét és a képeit. Visszaadja a cikk id-ját."""
     with conn.transaction():
+        old = conn.execute("SELECT text FROM articles WHERE link_id = %s", (link_id,)).fetchone()
         article_id = conn.execute(
             """
             INSERT INTO articles (link_id, domain_id, url, title, lead, content, authors, published_at,
@@ -432,6 +435,14 @@ def save_article(conn: psycopg.Connection, link_id: int, domain_id: int, article
                 "parser": parser,
             },
         ).fetchone()[0]
+        # Ha a cikk szövege megváltozott, a nyelvi elemzése elavult
+        conn.execute(
+            """
+            UPDATE articles SET nlp = NULL, nlp_status = NULL, nlp_at = NULL, nlp_error = NULL
+            WHERE id = %s AND text IS DISTINCT FROM %s
+            """,
+            (article_id, old[0] if old else None),
+        )
         # A megmaradó képek sorát frissítjük (így az arcfelismerés eredménye megmarad), a cikkből
         # eltűnt képeket az arcaikkal együtt töröljük
         removed_faces = [
@@ -557,7 +568,11 @@ def get_article(conn: psycopg.Connection, article_id: int) -> dict | None:
     cur = conn.cursor(row_factory=dict_row)
     article = cur.execute(
         f"""
-        SELECT {ARTICLE_LIST_COLUMNS}, a.content, a.modified_at, a.tags, a.language
+        SELECT {ARTICLE_LIST_COLUMNS}, a.content, a.modified_at, a.tags, a.language,
+               a.nlp_status, a.nlp_at, a.nlp_error, a.nlp->>'model' AS nlp_model,
+               jsonb_array_length(a.nlp->'sentences') AS sentence_count,
+               (SELECT count(*) FROM jsonb_array_elements(a.nlp->'tokens') t WHERE t->>'pos' <> 'PUNCT') AS word_count,
+               COALESCE(a.nlp->'entities', '[]') AS entities
         FROM articles a JOIN domains d ON d.id = a.domain_id
         WHERE a.id = %s
         """,
@@ -738,3 +753,83 @@ def detect_pending_faces(
         else:
             without_face += 1
     return with_face, without_face, failed
+
+
+# --- Nyelvi elemzés ----------------------------------------------------------
+
+
+def article_text(conn: psycopg.Connection, article_id: int) -> str | None:
+    """A cikk sima szövege (cím, lead, törzs), vagy None, ha nincs ilyen cikk."""
+    row = conn.execute("SELECT text FROM articles WHERE id = %s", (article_id,)).fetchone()
+    return row[0] if row else None
+
+
+def article_nlp(conn: psycopg.Connection, article_id: int) -> dict | None:
+    """A cikk szövege és a teljes elemzés eredménye, vagy None, ha nincs ilyen cikk."""
+    return (
+        conn.cursor(row_factory=dict_row)
+        .execute(
+            "SELECT id, language, text, nlp_status, nlp_at, nlp_error, nlp FROM articles WHERE id = %s",
+            (article_id,),
+        )
+        .fetchone()
+    )
+
+
+def analyze_article(conn: psycopg.Connection, article_id: int) -> str:
+    """A cikk szövegét, ha magyar nyelvű, a HuSpaCy-vel elemzi, és az eredményt az articles.nlp mezőbe menti.
+
+    Visszaadja az új nlp_status értéket ('done', 'skipped' vagy 'error'). LookupError, ha nincs ilyen cikk.
+    """
+    row = conn.execute("SELECT url, language, text FROM articles WHERE id = %s", (article_id,)).fetchone()
+    if not row:
+        raise LookupError(f"Ismeretlen cikk: {article_id}")
+    url, language, text = row
+
+    result, error = None, None
+    if not is_hungarian(language, text):
+        status = "skipped"
+    else:
+        try:
+            result = analyze(text)
+            status = "done"
+        except NlpError:
+            raise  # a modell hiánya nem a cikk hibája, nem jelöljük meg
+        except Exception as exc:
+            status, error = "error", str(exc) or type(exc).__name__
+            log.warning("HIBA  elemzés %s: %s", url, error)
+
+    conn.execute(
+        """
+        UPDATE articles SET nlp = %s, nlp_status = %s, nlp_at = now(), nlp_error = %s
+        WHERE id = %s AND text = %s
+        """,
+        (Jsonb(result) if result else None, status, error, article_id, text),
+    )
+    if status == "done":
+        log.info("OK    elemzés %s: %d token, %d entitás", url, len(result["tokens"]), len(result["entities"]))
+    return status
+
+
+def analyze_pending(
+    conn: psycopg.Connection, limit: int, domain_id: int | None = None, reanalyze: bool = False
+) -> tuple[int, int, int]:
+    """A még nem elemzett (reanalyze esetén az összes) cikk nyelvi elemzése.
+
+    Visszaadja: (elemzett, nem magyar, hibás). NlpError, ha a modell nem tölthető be.
+    """
+    rows = conn.execute(
+        """
+        SELECT id FROM articles
+        WHERE (%(reanalyze)s OR nlp_status IS NULL)
+          AND (%(domain_id)s::bigint IS NULL OR domain_id = %(domain_id)s)
+        ORDER BY id
+        LIMIT %(limit)s
+        """,
+        {"reanalyze": reanalyze, "domain_id": domain_id, "limit": limit},
+    ).fetchall()
+    counts = {"done": 0, "skipped": 0, "error": 0}
+    for (article_id,) in rows:
+        with conn.transaction():  # cikkenként véglegesítünk
+            counts[analyze_article(conn, article_id)] += 1
+    return counts["done"], counts["skipped"], counts["error"]

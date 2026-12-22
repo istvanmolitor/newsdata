@@ -11,6 +11,26 @@ const error = ref('')
 const loading = ref(false)
 const reparsing = ref(false)
 const detecting = ref(false)
+const analyzing = ref(false)
+
+const ENTITY_LABELS = { PER: 'Személyek', ORG: 'Szervezetek', LOC: 'Helyek', MISC: 'Egyéb' }
+
+// Az entitások típusonként, szótári alak szerint összevonva, a gyakoribb elöl
+const entityGroups = computed(() => {
+  const groups = {}
+  for (const e of article.value?.entities ?? []) {
+    const counts = (groups[e.label] ??= new Map())
+    counts.set(e.lemma, (counts.get(e.lemma) ?? 0) + 1)
+  }
+  const order = Object.keys(ENTITY_LABELS)
+  return Object.entries(groups)
+    .sort(([a], [b]) => (order.indexOf(a) + 1 || 99) - (order.indexOf(b) + 1 || 99))
+    .map(([label, counts]) => ({
+      label,
+      name: ENTITY_LABELS[label] ?? label,
+      items: [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'hu')),
+    }))
+})
 
 const mainImage = computed(() => article.value?.images.find((i) => i.is_main))
 const bodyImages = computed(() => article.value?.images.filter((i) => !i.is_main) ?? [])
@@ -51,6 +71,18 @@ async function detectFaces() {
     error.value = e.message
   } finally {
     detecting.value = false
+  }
+}
+
+async function analyze() {
+  analyzing.value = true
+  error.value = ''
+  try {
+    article.value = await api.analyzeArticle(article.value.id)
+  } catch (e) {
+    error.value = e.message
+  } finally {
+    analyzing.value = false
   }
 }
 
@@ -120,6 +152,25 @@ watch(() => props.id, load, { immediate: true })
     </section>
     <p v-else-if="article.images.length && !unchecked" class="muted">A képeken nincs arc.</p>
 
+    <section v-if="article.nlp_status === 'done'">
+      <h2>Szövegelemzés</h2>
+      <p class="muted small">
+        {{ article.sentence_count }} mondat, {{ article.word_count }} szó, {{ article.entities.length }} entitás
+      </p>
+      <div v-for="g in entityGroups" :key="g.label" class="entity-group">
+        <h3>{{ g.name }}</h3>
+        <p class="tags">
+          <span v-for="[lemma, n] in g.items" :key="lemma" :class="['badge', `entity-${g.label}`]">
+            {{ lemma }}<span v-if="n > 1" class="count">{{ n }}</span>
+          </span>
+        </p>
+      </div>
+      <p v-if="!entityGroups.length" class="muted">A szövegben nincs megnevezett entitás.</p>
+    </section>
+    <p v-else-if="article.nlp_status === 'error'" class="message message-error">
+      Szövegelemzési hiba: {{ article.nlp_error }}
+    </p>
+
     <p v-if="article.tags.length" class="tags">
       <span v-for="t in article.tags" :key="t" class="badge">{{ t }}</span>
     </p>
@@ -133,12 +184,26 @@ watch(() => props.id, load, { immediate: true })
       <dd>{{ formatDate(article.parsed_at) }}</dd>
       <dt>Nyelv</dt>
       <dd>{{ article.language ?? '–' }}</dd>
+      <dt>Szöveg</dt>
+      <dd><a :href="api.articleTextUrl(article.id)" target="_blank">sima szöveg (txt)</a></dd>
+      <dt>Szövegelemzés</dt>
+      <dd>
+        <template v-if="article.nlp_status === 'done'">
+          {{ formatDate(article.nlp_at) }}, {{ article.nlp_model }}
+        </template>
+        <template v-else-if="article.nlp_status === 'skipped'">nem magyar nyelvű cikk, kihagyva</template>
+        <template v-else-if="article.nlp_status === 'error'">hiba ({{ formatDate(article.nlp_at) }})</template>
+        <template v-else>még nem készült</template>
+      </dd>
     </dl>
     <button class="secondary" :disabled="reparsing" @click="reparse">
       {{ reparsing ? 'Feldolgozás…' : 'Újrafeldolgozás' }}
     </button>
     <button v-if="article.images.length" class="secondary" :disabled="detecting" @click="detectFaces">
       {{ detecting ? 'Arcfelismerés…' : unchecked ? 'Arcfelismerés' : 'Arcfelismerés újra' }}
+    </button>
+    <button class="secondary" :disabled="analyzing" @click="analyze">
+      {{ analyzing ? 'Elemzés…' : article.nlp_status ? 'Szövegelemzés újra' : 'Szövegelemzés' }}
     </button>
   </article>
 </template>

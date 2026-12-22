@@ -7,6 +7,7 @@
   - `newsdata/scraper.py` – URL-kezelés, HTML letöltés és mentés
   - `newsdata/feeds.py` – RSS/Atom csatornák letöltése, feldolgozása
   - `newsdata/parsers/` – domainenkénti cikk-parserek (`base.py`: közös ős `BaseParser`, DTO-k `ArticleDTO`, `ImageDTO`; `index_hu.py`, `telex_hu.py`; a többi domainre `GenericParser`)
+  - `newsdata/nlp.py` – a magyar cikkek nyelvi elemzése (HuSpaCy)
   - `newsdata/repository.py` – adatbázis-műveletek
   - `newsdata/api.py` – HTTP API (`/api/...`)
   - `newsdata/cli.py` – parancssori felület
@@ -19,7 +20,7 @@
 ## Indítás
 
 ```bash
-make install   # virtualenv + pip csomagok + npm csomagok
+make install   # virtualenv + pip csomagok + HuSpaCy modell + npm csomagok
 make dev       # Postgres + backend (:8000) + frontend (:5173), Ctrl+C mindet leállítja
 ```
 
@@ -36,6 +37,7 @@ make feeds [DOMAIN=index.hu] [DOWNLOAD=1]                       # csatornák lek
 make parse [LIMIT=1000] [DOMAIN=index.hu] [REPARSE=1]           # letöltött cikkek feldolgozása az articles táblába
 make reclassify [DOMAIN=index.hu]                               # a "page" linkek típusának újbóli megállapítása
 make faces [LIMIT=1000] [DOMAIN=index.hu] [RECHECK=1]           # arcfelismerés a cikkek képein
+make nlp [LIMIT=1000] [DOMAIN=index.hu] [REANALYZE=1]           # a magyar cikkek nyelvi elemzése (HuSpaCy)
 make parsers                                                    # regisztrált domain parserek
 ```
 
@@ -56,6 +58,26 @@ nem tölthető le / nem dekódolható, ilyenkor a hiba a `face_error` mezőben).
 a detektor magabiztossága az `image_faces` táblába, a kivágott arcképek a `data/faces/` mappába kerülnek.
 Az érzékenység a `FACE_SCORE_THRESHOLD` env változóval állítható (alapból 0.8). Újrafeldolgozáskor a cikkben
 megmaradó képek eredménye megmarad, az eltűnt képek arcképei törlődnek.
+
+## Szöveg és nyelvi elemzés
+
+Az `articles.text` generált oszlop a cikk sima szövege: cím, lead és törzs, üres sorral elválasztva
+(`GET /api/articles/{id}/text`). A `make nlp` ezt a szöveget elemzi a [HuSpaCy](https://github.com/huspacy/huspacy)
+modellel (`newsdata/nlp.py`), ha a cikk magyar nyelvű (a parser által talált `language` alapján, ennek
+hiányában a gyakori magyar szavak aránya alapján). A bekezdéshatárok mindig mondathatárok.
+
+Az eredmény az `articles` tábla mezőibe kerül:
+
+- `nlp` (JSONB): `model`; `sentences` (`start`, `end`); `tokens` (`i`, `text`, `start`, `lemma`, `pos`, `tag`,
+  `morph`, `dep`, `head`, `sent`, `is_stop`, `ent`); `entities` (`text`, `lemma`, `label`: PER/LOC/ORG/MISC,
+  `start`, `end`, `start_token`, `end_token`). A karakterpozíciók a `text` mezőre, a `head` és a `*_token`
+  a tokenek `i` sorszámára vonatkoznak (a szóköz/sortörés tokenek nem szerepelnek a listában).
+- `nlp_status`: `NULL` (még nem elemzett), `done`, `skipped` (nem magyar nyelvű), `error` (lásd `nlp_error`)
+- `nlp_at`: az elemzés ideje
+
+Ha újrafeldolgozáskor a cikk szövege megváltozik, az elemzés törlődik, és a következő `make nlp` újra elkészíti.
+A modell pip csomag, a `make install-nlp` telepíti (alapból `hu_core_news_md`; pontosabb, de nagyobb:
+`make install-nlp NLP_MODEL=hu_core_news_lg NLP_MODEL_VERSION=...`, és futtatáskor `NLP_MODEL=hu_core_news_lg` env változó).
 
 Új domain parsere: egy új modul a `backend/newsdata/parsers/` mappában, benne egy `BaseParser`
 leszármazott `domains = ("pelda.hu",)` attribútummal és szelektorokkal (`content_selector`,
@@ -80,6 +102,10 @@ metódusokkal. A parser automatikusan regisztrálódik.
 | POST | `/api/articles/{id}/faces` | a cikk képeinek (újbóli) arcfelismerése |
 | POST | `/api/domains/{domain}/faces?limit=&recheck=` | a domain még nem vizsgált képeinek arcfelismerése |
 | GET | `/api/faces/{id}.jpg` | egy kivágott arckép |
+| GET | `/api/articles/{id}/text` | a cikk sima szövege (`text/plain`) |
+| GET | `/api/articles/{id}/nlp` | a cikk szövege és a teljes nyelvi elemzés |
+| POST | `/api/articles/{id}/nlp` | a cikk (újbóli) nyelvi elemzése |
+| POST | `/api/domains/{domain}/nlp?limit=&reanalyze=` | a domain még nem elemzett cikkeinek nyelvi elemzése |
 | GET | `/api/parsers` | regisztrált domain parserek |
 | GET | `/api/feeds` | az összes RSS csatorna |
 | GET | `/api/domains/{domain}/feeds` | a domain csatornái |

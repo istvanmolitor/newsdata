@@ -6,17 +6,20 @@ VENV     := .venv
 VPY      := $(abspath $(VENV))/bin/python
 API_PORT ?= 8000
 WEB_PORT ?= 5173
+NLP_MODEL         ?= hu_core_news_md
+NLP_MODEL_VERSION ?= 3.8.1
+NLP_MODEL_WHEEL   := data/models/$(NLP_MODEL)-$(NLP_MODEL_VERSION)-py3-none-any.whl
 
-.PHONY: help install install-backend install-frontend db db-stop db-logs start \
+.PHONY: help install install-backend install-frontend install-nlp db db-stop db-logs start \
         backend frontend dev build clean add download save feed-add feeds \
-        parse reclassify faces parsers
+        parse reclassify faces nlp parsers
 
 help: ## Elérhető parancsok listája
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
 
 # --- Telepítés ---------------------------------------------------------------
 
-install: install-backend install-frontend ## Minden függőség telepítése
+install: install-backend install-frontend install-nlp ## Minden függőség telepítése
 
 $(VENV)/bin/python:
 	$(PYTHON) -m venv $(VENV)
@@ -24,6 +27,17 @@ $(VENV)/bin/python:
 install-backend: $(VENV)/bin/python ## Python virtualenv és csomagok
 	$(VPY) -m pip install -q --upgrade pip
 	$(VPY) -m pip install -q -r backend/requirements.txt
+
+install-nlp: install-backend ## A HuSpaCy modell telepítése (alapból hu_core_news_md, NLP_MODEL=hu_core_news_lg)
+	@if $(VPY) -c "import $(NLP_MODEL), sys; sys.exit($(NLP_MODEL).__version__ != '$(NLP_MODEL_VERSION)')" 2>/dev/null; then \
+		echo "$(NLP_MODEL) $(NLP_MODEL_VERSION) már telepítve"; \
+	else \
+		mkdir -p data/models && \
+		curl -fL --progress-bar -o $(NLP_MODEL_WHEEL).part \
+			https://huggingface.co/huspacy/$(NLP_MODEL)/resolve/v$(NLP_MODEL_VERSION)/$(NLP_MODEL)-any-py3-none-any.whl && \
+		mv $(NLP_MODEL_WHEEL).part $(NLP_MODEL_WHEEL) && \
+		$(VPY) -m pip install -q $(NLP_MODEL_WHEEL) && rm $(NLP_MODEL_WHEEL); \
+	fi
 
 install-frontend: ## npm csomagok
 	cd frontend && npm install --no-audit --no-fund
@@ -105,6 +119,9 @@ reclassify: ## A page típusú linkek típusának újbóli megállapítása: mak
 
 faces: ## Arcfelismerés a cikkek képein: make faces [LIMIT=1000] [DOMAIN=index.hu] [RECHECK=1]
 	cd backend && $(VPY) -m newsdata.cli faces $(or $(LIMIT),1000) $(if $(DOMAIN),-d $(DOMAIN)) $(if $(RECHECK),--recheck)
+
+nlp: ## A magyar cikkek nyelvi elemzése (HuSpaCy): make nlp [LIMIT=1000] [DOMAIN=index.hu] [REANALYZE=1]
+	cd backend && $(VPY) -m newsdata.cli nlp $(or $(LIMIT),1000) $(if $(DOMAIN),-d $(DOMAIN)) $(if $(REANALYZE),--reanalyze)
 
 parsers: ## A regisztrált domain parserek listája
 	cd backend && $(VPY) -m newsdata.cli parsers

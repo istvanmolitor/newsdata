@@ -98,3 +98,19 @@ CREATE TABLE IF NOT EXISTS image_faces (
 );
 
 CREATE INDEX IF NOT EXISTS image_faces_image_idx ON image_faces (image_id);
+
+-- A cikk sima szövege (cím, lead, törzs, üres sorral elválasztva): ezt elemzi a HuSpaCy
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS text TEXT GENERATED ALWAYS AS (
+    title || COALESCE(E'\n\n' || NULLIF(lead, ''), '') || COALESCE(E'\n\n' || NULLIF(content, ''), '')
+) STORED;
+
+-- Nyelvi elemzés (HuSpaCy), csak a magyar cikkeken. nlp_status: NULL, amíg nem elemeztük (vagy a cikk
+-- szövege azóta megváltozott); 'done': kész, az eredmény az nlp mezőben; 'skipped': nem magyar nyelvű;
+-- 'error': hiba, lásd nlp_error
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS nlp JSONB;  -- {model, sentences, tokens, entities}, a pozíciók a text mezőre vonatkoznak
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS nlp_status TEXT CHECK (nlp_status IN ('done', 'skipped', 'error'));
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS nlp_at TIMESTAMPTZ;  -- az utolsó elemzés ideje
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS nlp_error TEXT;
+
+-- A még nem elemzett cikkek gyors lekérdezéséhez
+CREATE INDEX IF NOT EXISTS articles_nlp_pending_idx ON articles (id) WHERE nlp_status IS NULL;
