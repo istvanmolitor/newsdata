@@ -1,0 +1,320 @@
+"""HTTP API a newsdata adatbázishoz.
+
+Indítás (a backend mappából): uvicorn newsdata.api:app --reload
+"""
+
+import logging
+from contextlib import asynccontextmanager
+from datetime import datetime
+from typing import Literal
+
+from fastapi import APIRouter, BackgroundTasks, FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+from . import repository as repo
+from .config import CORS_ORIGINS
+from .scraper import normalize_host, validate_url
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    with repo.connect() as conn:
+        repo.ensure_schema(conn)
+    yield
+
+
+app = FastAPI(title="newsdata API", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=["*"], allow_headers=["*"])
+api = APIRouter(prefix="/api")
+
+MAX_URLS_PER_REQUEST = 1000
+
+
+# --- Sémák -------------------------------------------------------------------
+
+
+class DomainStats(BaseModel):
+    id: int
+    domain: str
+    slug: str
+    created_at: datetime
+    total: int
+    downloaded: int
+    pending: int  # még letöltésre vár
+    failed: int  # MAX_ATTEMPTS-szer sikertelen, nem próbáljuk újra
+
+
+class DomainCreate(BaseModel):
+    host: str = Field(description='Pl. "index.hu", "www.index.hu" vagy "https://index.hu/"')
+
+
+class DomainCreated(DomainStats):
+    created: bool
+
+
+class Link(BaseModel):
+    id: int
+    url: str
+    status: Literal["downloaded", "pending", "failed"]
+    file_path: str | None
+    downloaded_at: datetime | None
+    attempts: int
+    last_error: str | None
+    created_at: datetime
+
+
+class LinkPage(BaseModel):
+    items: list[Link]
+    total: int
+    limit: int
+    offset: int
+
+
+class LinksCreate(BaseModel):
+    urls: list[str] = Field(max_length=MAX_URLS_PER_REQUEST)
+    download: bool = Field(False, description="Az új linkek letöltése azonnal, a háttérben")
+
+
+class LinkResult(BaseModel):
+    url: str
+    status: Literal["added", "existing", "invalid"]
+    domain: str | None = None
+    error: str | None = None
+
+
+class LinksCreated(BaseModel):
+    added: int
+    existing: int
+    invalid: int
+    results: list[LinkResult]
+    download_started: bool
+
+
+class Feed(BaseModel):
+    id: int
+    domain: str
+    url: str
+    title: str | None
+    last_fetched_at: datetime | None
+    last_item_count: int | None
+    last_added: int | None
+    last_error: str | None
+    created_at: datetime
+
+
+class FeedCreate(BaseModel):
+    url: str = Field(description="Az RSS/Atom csatorna URL-je")
+
+
+class FeedCreated(Feed):
+    created: bool
+
+
+class FeedImport(BaseModel):
+    id: int
+    url: str
+    found: int  # ennyi link volt a csatornában
+    added: int
+    existing: int
+    invalid: int
+    error: str | None
+
+
+class FeedImports(BaseModel):
+    feeds: list[FeedImport]
+    added: int
+    download_started: bool
+
+
+# --- Segédfüggvények ---------------------------------------------------------
+
+
+def parse_host(domain: str) -> str:
+    try:
+        return normalize_host(domain)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def get_domain_stats(conn, host: str) -> dict:
+    rows = repo.domain_stats(conn, host)
+    if not rows:
+        raise HTTPException(status_code=404, detail=f"Ismeretlen domain: {host}")
+    return rows[0]
+
+
+def download_in_background(link_ids: list[int]) -> None:
+    with repo.connect() as conn:
+        ok, failed = repo.download_pending(conn, len(link_ids), only_ids=link_ids)
+    logging.getLogger(__name__).info("Háttérletöltés kész: %d sikeres, %d sikertelen", ok, failed)
+
+
+def require_domain(conn, domain: str) -> int:
+    host = parse_host(domain)
+    found = repo.find_domain(conn, host)
+    if not found:
+        raise HTTPException(status_code=404, detail=f"Ismeretlen domain: {host}")
+    return found[0]
+
+
+def import_feeds(results: list[dict], download: bool, background: BackgroundTasks) -> dict:
+    new_ids = [i for r in results for i in r["new_ids"]]
+    download_started = download and bool(new_ids)
+    if download_started:
+        background.add_task(download_in_background, new_ids)
+    return {"feeds": results, "added": len(new_ids), "download_started": download_started}
+
+
+# --- Végpontok ---------------------------------------------------------------
+
+
+@api.get("/domains", response_model=list[DomainStats])
+def list_domains() -> list[dict]:
+    """Az összes domain, linkszámokkal."""
+    with repo.connect() as conn:
+        return repo.domain_stats(conn)
+
+
+@api.post("/domains", response_model=DomainCreated, status_code=201)
+def create_domain(body: DomainCreate) -> dict:
+    """Új domain felvétele. Ha már létezik, a meglévőt adja vissza (created=false)."""
+    host = parse_host(body.host)
+    with repo.connect() as conn:
+        _, _, created = repo.get_or_create_domain(conn, host)
+        return {**get_domain_stats(conn, host), "created": created}
+
+
+@api.get("/domains/{domain}", response_model=DomainStats)
+def get_domain(domain: str) -> dict:
+    with repo.connect() as conn:
+        return get_domain_stats(conn, parse_host(domain))
+
+
+@api.delete("/domains/{domain}", status_code=204)
+def delete_domain(domain: str) -> None:
+    """Domain törlése a linkjeivel, csatornáival és a letöltött HTML fájljaival együtt."""
+    with repo.connect() as conn:
+        repo.delete_domain(conn, require_domain(conn, domain))
+
+
+@api.get("/domains/{domain}/links/count", response_model=DomainStats)
+def domain_link_count(domain: str) -> dict:
+    """Visszaadja, hány link tartozik a domainhez, letöltési állapot szerint bontva."""
+    return get_domain(domain)
+
+
+@api.get("/domains/{domain}/links", response_model=LinkPage)
+def domain_links(
+    domain: str,
+    status: Literal["downloaded", "pending", "failed"] | None = None,
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+) -> dict:
+    """A domain linkjei, legújabb elöl, opcionálisan állapot szerint szűrve."""
+    with repo.connect() as conn:
+        items, total = repo.list_links(conn, require_domain(conn, domain), status, limit, offset)
+    return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+
+@api.post("/links", response_model=LinksCreated)
+def create_links(body: LinksCreate, background: BackgroundTasks) -> dict:
+    """Linkek felvétele letöltendőként. Az ismeretlen domainek automatikusan létrejönnek."""
+    results: list[dict] = []
+    new_ids: list[int] = []
+    seen: set[str] = set()
+
+    with repo.connect() as conn:
+        for raw in body.urls:
+            raw = raw.strip()
+            if not raw or raw in seen:
+                continue
+            seen.add(raw)
+            try:
+                url = validate_url(raw)
+                link_id, _, is_new = repo.ensure_link(conn, url)
+            except ValueError as exc:
+                results.append({"url": raw, "status": "invalid", "error": str(exc)})
+                continue
+            if is_new:
+                new_ids.append(link_id)
+            results.append(
+                {"url": url, "status": "added" if is_new else "existing", "domain": normalize_host(url)}
+            )
+
+    download_started = body.download and bool(new_ids)
+    if download_started:
+        background.add_task(download_in_background, new_ids)
+
+    counts = {s: sum(r["status"] == s for r in results) for s in ("added", "existing", "invalid")}
+    return {**counts, "results": results, "download_started": download_started}
+
+
+# --- RSS csatornák ---
+
+
+@api.get("/feeds", response_model=list[Feed])
+def list_feeds() -> list[dict]:
+    """Az összes regisztrált csatorna."""
+    with repo.connect() as conn:
+        return repo.list_feeds(conn)
+
+
+@api.get("/domains/{domain}/feeds", response_model=list[Feed])
+def domain_feeds(domain: str) -> list[dict]:
+    """A domainhez regisztrált csatornák."""
+    with repo.connect() as conn:
+        return repo.list_feeds(conn, require_domain(conn, domain))
+
+
+@api.post("/domains/{domain}/feeds", response_model=FeedCreated, status_code=201)
+def create_feed(domain: str, body: FeedCreate) -> dict:
+    """Csatorna regisztrálása a domainhez. Ha az URL már szerepel, a meglévőt adja vissza (created=false)."""
+    with repo.connect() as conn:
+        domain_id = require_domain(conn, domain)
+        try:
+            feed_id, created = repo.add_feed(conn, domain_id, body.url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {**repo.get_feed(conn, feed_id), "created": created}
+
+
+@api.delete("/feeds/{feed_id}", status_code=204)
+def delete_feed(feed_id: int) -> None:
+    """Csatorna törlése. A belőle már felvett linkek megmaradnak."""
+    with repo.connect() as conn:
+        if not repo.delete_feed(conn, feed_id):
+            raise HTTPException(status_code=404, detail=f"Ismeretlen csatorna: {feed_id}")
+
+
+@api.post("/feeds/fetch", response_model=FeedImports)
+def fetch_all_feeds(background: BackgroundTasks, download: bool = False) -> dict:
+    """Az összes csatorna lekérése, az új linkek felvétele (download=true esetén letöltése is)."""
+    with repo.connect() as conn:
+        results = repo.import_all_feeds(conn)
+    return import_feeds(results, download, background)
+
+
+@api.post("/domains/{domain}/feeds/fetch", response_model=FeedImports)
+def fetch_domain_feeds(domain: str, background: BackgroundTasks, download: bool = False) -> dict:
+    """A domain összes csatornájának lekérése."""
+    with repo.connect() as conn:
+        results = repo.import_all_feeds(conn, require_domain(conn, domain))
+    return import_feeds(results, download, background)
+
+
+@api.post("/feeds/{feed_id}/fetch", response_model=FeedImports)
+def fetch_feed(feed_id: int, background: BackgroundTasks, download: bool = False) -> dict:
+    """Egy csatorna lekérése, az új linkek felvétele (download=true esetén letöltése is)."""
+    with repo.connect() as conn:
+        feed = repo.get_feed(conn, feed_id)
+        if not feed:
+            raise HTTPException(status_code=404, detail=f"Ismeretlen csatorna: {feed_id}")
+        result = {"id": feed_id, "url": feed["url"], **repo.import_feed(conn, feed_id)}
+    return import_feeds([result], download, background)
+
+
+app.include_router(api)

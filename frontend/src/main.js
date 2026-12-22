@@ -1,0 +1,20 @@
+import { createApp } from 'vue'
+import { createRouter, createWebHistory } from 'vue-router'
+import App from './App.vue'
+import DomainsView from './views/DomainsView.vue'
+import DomainDetailView from './views/DomainDetailView.vue'
+import LinksSubmitView from './views/LinksSubmitView.vue'
+import FeedsView from './views/FeedsView.vue'
+import './style.css'
+
+const router = createRouter({
+  history: createWebHistory(),
+  routes: [
+    { path: '/', name: 'domains', component: DomainsView },
+    { path: '/domains/:host', name: 'domain', component: DomainDetailView, props: true },
+    { path: '/links/new', name: 'links-new', component: LinksSubmitView },
+    { path: '/feeds', name: 'feeds', component: FeedsView },
+  ],
+})
+
+createApp(App).use(router).mount('#app')

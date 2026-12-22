@@ -1,0 +1,41 @@
+async function request(path, options = {}) {
+  const res = await fetch(`/api${path}`, {
+    headers: { 'Content-Type': 'application/json' },
+    ...options,
+    body: options.body ? JSON.stringify(options.body) : undefined,
+  })
+  if (res.status === 204) return null
+  const data = await res.json().catch(() => null)
+  if (!res.ok) {
+    const detail = data?.detail
+    const message = Array.isArray(detail) ? detail.map((d) => d.msg).join(', ') : detail
+    throw new Error(message || `HTTP ${res.status}`)
+  }
+  return data
+}
+
+export const api = {
+  listDomains: () => request('/domains'),
+  getDomain: (host) => request(`/domains/${encodeURIComponent(host)}`),
+  createDomain: (host) => request('/domains', { method: 'POST', body: { host } }),
+  deleteDomain: (host) => request(`/domains/${encodeURIComponent(host)}`, { method: 'DELETE' }),
+  listLinks: (host, { status, limit, offset }) => {
+    const params = new URLSearchParams({ limit, offset })
+    if (status) params.set('status', status)
+    return request(`/domains/${encodeURIComponent(host)}/links?${params}`)
+  },
+  addLinks: (urls, download) => request('/links', { method: 'POST', body: { urls, download } }),
+  listFeeds: (host) => request(host ? `/domains/${encodeURIComponent(host)}/feeds` : '/feeds'),
+  createFeed: (host, url) =>
+    request(`/domains/${encodeURIComponent(host)}/feeds`, { method: 'POST', body: { url } }),
+  deleteFeed: (id) => request(`/feeds/${id}`, { method: 'DELETE' }),
+  fetchFeed: (id, download) => request(`/feeds/${id}/fetch?download=${download}`, { method: 'POST' }),
+  fetchFeeds: (host, download) =>
+    request(`${host ? `/domains/${encodeURIComponent(host)}` : ''}/feeds/fetch?download=${download}`, {
+      method: 'POST',
+    }),
+}
+
+export function formatDate(value) {
+  return value ? new Date(value).toLocaleString('hu-HU') : '–'
+}
