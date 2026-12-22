@@ -9,6 +9,7 @@ from psycopg.rows import dict_row
 
 from .config import DATABASE_URL, HTML_DIR, MAX_ATTEMPTS, PROJECT_ROOT
 from .feeds import fetch_feed
+from .parsers import ArticleDTO, LinkType, ParseError, get_parser
 from .scraper import domain_host, save_html, slugify, validate_url
 
 log = logging.getLogger(__name__)
@@ -102,7 +103,8 @@ def domain_stats(conn: psycopg.Connection, host: str | None = None) -> list[dict
             count(l.id) AS total,
             count(l.id) FILTER (WHERE {STATUS_FILTERS['downloaded']}) AS downloaded,
             count(l.id) FILTER (WHERE {STATUS_FILTERS['pending']}) AS pending,
-            count(l.id) FILTER (WHERE {STATUS_FILTERS['failed']}) AS failed
+            count(l.id) FILTER (WHERE {STATUS_FILTERS['failed']}) AS failed,
+            (SELECT count(*) FROM articles a WHERE a.domain_id = d.id) AS articles
         FROM domains d
         LEFT JOIN links l ON l.domain_id = d.id
         {where}
@@ -116,12 +118,21 @@ def domain_stats(conn: psycopg.Connection, host: str | None = None) -> list[dict
 # --- Linkek ------------------------------------------------------------------
 
 
-def ensure_link(conn: psycopg.Connection, url: str) -> tuple[int, str, bool]:
-    """Felveszi a linket (és szükség esetén a domainjét). Visszaadja: (link id, domain slug, új-e)."""
+def classify_link(url: str, fallback: LinkType = "page") -> LinkType:
+    """A link típusa a domain parsere szerint. Ha a parser csak annyit tud, hogy "page", a fallback-et adja."""
+    link_type = get_parser(domain_host(url)).link_type(url)
+    return fallback if link_type == "page" else link_type
+
+
+def ensure_link(conn: psycopg.Connection, url: str, link_type: LinkType | None = None) -> tuple[int, str, bool]:
+    """Felveszi a linket (és szükség esetén a domainjét). Visszaadja: (link id, domain slug, új-e).
+
+    link_type nélkül a típust a domain parsere állapítja meg az URL-ből. Meglévő link típusa nem változik.
+    """
     domain_id, slug, _ = get_or_create_domain(conn, domain_host(url))
     row = conn.execute(
-        "INSERT INTO links (domain_id, url) VALUES (%s, %s) ON CONFLICT (url) DO NOTHING RETURNING id",
-        (domain_id, url),
+        "INSERT INTO links (domain_id, url, type) VALUES (%s, %s, %s) ON CONFLICT (url) DO NOTHING RETURNING id",
+        (domain_id, url, link_type or classify_link(url)),
     ).fetchone()
     if row:
         return row[0], slug, True
@@ -130,20 +141,28 @@ def ensure_link(conn: psycopg.Connection, url: str) -> tuple[int, str, bool]:
 
 
 def list_links(
-    conn: psycopg.Connection, domain_id: int, status: str | None, limit: int, offset: int
+    conn: psycopg.Connection,
+    domain_id: int,
+    status: str | None,
+    limit: int,
+    offset: int,
+    link_type: LinkType | None = None,
 ) -> tuple[list[dict], int]:
     """Egy domain linkjei, legújabb elöl. Visszaadja: (linkek, összes darabszám a szűrés után)."""
     where = "l.domain_id = %(domain_id)s"
     if status:
         where += f" AND {STATUS_FILTERS[status]}"
-    params = {"domain_id": domain_id, "max": MAX_ATTEMPTS, "limit": limit, "offset": offset}
+    if link_type:
+        where += " AND l.type = %(type)s"
+    params = {"domain_id": domain_id, "max": MAX_ATTEMPTS, "limit": limit, "offset": offset, "type": link_type}
     cur = conn.cursor(row_factory=dict_row)
     total = cur.execute(f"SELECT count(*) AS n FROM links l WHERE {where}", params).fetchone()["n"]
     rows = cur.execute(
         f"""
-        SELECT l.id, l.url, l.file_path, l.downloaded_at, l.attempts, l.last_error, l.created_at,
-               {LINK_STATUS_SQL} AS status
+        SELECT l.id, l.url, l.type, l.file_path, l.downloaded_at, l.attempts, l.last_error, l.created_at,
+               {LINK_STATUS_SQL} AS status, a.id AS article_id
         FROM links l
+        LEFT JOIN articles a ON a.link_id = l.id
         WHERE {where}
         ORDER BY l.id DESC
         LIMIT %(limit)s OFFSET %(offset)s
@@ -172,7 +191,10 @@ def mark_failed(conn: psycopg.Connection, link_id: int, error: str) -> None:
 
 
 def download_link(conn: psycopg.Connection, link_id: int, url: str, domain_slug: str) -> Path | None:
-    """Letölti a linket, és rögzíti az eredményt. Siker esetén a fájl útvonalát adja vissza."""
+    """Letölti a linket, és rögzíti az eredményt. Siker esetén a fájl útvonalát adja vissza.
+
+    A cikkeket (és a cikknek bizonyuló "page" linkeket) a letöltés után fel is dolgozza.
+    """
     try:
         target = save_html(url, domain_slug)
     except Exception as exc:
@@ -181,6 +203,12 @@ def download_link(conn: psycopg.Connection, link_id: int, url: str, domain_slug:
         return None
     mark_downloaded(conn, link_id, target)
     log.info("OK    %s -> %s", url, target)
+    try:
+        # savepoint: a feldolgozás hibája nem görgeti vissza (és nem teszi sikertelenné) a letöltést
+        with conn.transaction():
+            parse_link(conn, link_id)
+    except Exception as exc:
+        log.warning("HIBA  feldolgozás %s: %s", url, exc)
     return target
 
 
@@ -303,7 +331,9 @@ def import_feed(conn: psycopg.Connection, feed_id: int) -> dict:
     with conn.transaction():
         for link in parsed.links:
             try:
-                link_id, _, is_new = ensure_link(conn, validate_url(link))
+                url = validate_url(link)
+                # A csatorna elemei cikkek, hacsak a parser nem ismeri fel másnak (pl. rss, sitemap)
+                link_id, _, is_new = ensure_link(conn, url, classify_link(url, fallback="article"))
             except ValueError:
                 result["invalid"] += 1
                 continue
@@ -331,3 +361,190 @@ def import_all_feeds(conn: psycopg.Connection, domain_id: int | None = None) -> 
         {"id": f["id"], "url": f["url"], **import_feed(conn, f["id"])}
         for f in list_feeds(conn, domain_id)
     ]
+
+
+# --- Cikkek ------------------------------------------------------------------
+
+PARSABLE_TYPES = ("article", "page")
+
+
+def parse_link(conn: psycopg.Connection, link_id: int) -> int | None:
+    """A letöltött link HTML-jét a domain parserével feldolgozza, és a cikket elmenti.
+
+    Csak "article" és "page" típusú linkkel foglalkozik. Egy "page" link akkor számít cikknek, ha a
+    parser a HTML alapján annak látja (og:type=article, NewsArticle JSON-LD); ilyenkor a típusa
+    "article"-re változik. Visszaadja a cikk id-ját, vagy None-t, ha a link nem cikk.
+    ParseError, ha a link cikk, de nem dolgozható fel.
+    """
+    row = conn.execute("SELECT url, type, file_path, domain_id FROM links WHERE id = %s", (link_id,)).fetchone()
+    if not row:
+        raise LookupError(f"Ismeretlen link: {link_id}")
+    url, link_type, file_path, domain_id = row
+    if link_type not in PARSABLE_TYPES:
+        return None
+    if not file_path:
+        raise ParseError(f"A link még nincs letöltve: {url}")
+
+    parser = get_parser(domain_host(url))
+    html = (HTML_DIR / file_path).read_text(encoding="utf-8")
+    if link_type == "page":
+        if not parser.is_article_html(parser.soup(html)):
+            return None
+        conn.execute("UPDATE links SET type = 'article' WHERE id = %s", (link_id,))
+
+    article = parser.parse_article(html, url)
+    article_id = save_article(conn, link_id, domain_id, article, parser.name)
+    log.info("OK    cikk %s: %s (%d kép)", url, article.title, len(article.images))
+    return article_id
+
+
+def save_article(conn: psycopg.Connection, link_id: int, domain_id: int, article: ArticleDTO, parser: str) -> int:
+    """Elmenti (vagy felülírja) a link cikkét és a képeit. Visszaadja a cikk id-ját."""
+    with conn.transaction():
+        article_id = conn.execute(
+            """
+            INSERT INTO articles (link_id, domain_id, url, title, lead, content, authors, published_at,
+                                  modified_at, section, tags, language, parser)
+            VALUES (%(link_id)s, %(domain_id)s, %(url)s, %(title)s, %(lead)s, %(content)s, %(authors)s,
+                    %(published_at)s, %(modified_at)s, %(section)s, %(tags)s, %(language)s, %(parser)s)
+            ON CONFLICT (link_id) DO UPDATE SET
+                url = EXCLUDED.url, title = EXCLUDED.title, lead = EXCLUDED.lead, content = EXCLUDED.content,
+                authors = EXCLUDED.authors, published_at = EXCLUDED.published_at,
+                modified_at = EXCLUDED.modified_at, section = EXCLUDED.section, tags = EXCLUDED.tags,
+                language = EXCLUDED.language, parser = EXCLUDED.parser, parsed_at = now()
+            RETURNING id
+            """,
+            {
+                "link_id": link_id,
+                "domain_id": domain_id,
+                "url": article.url,
+                "title": article.title,
+                "lead": article.lead,
+                "content": article.content,
+                "authors": article.authors,
+                "published_at": article.published_at,
+                "modified_at": article.modified_at,
+                "section": article.section,
+                "tags": article.tags,
+                "language": article.language,
+                "parser": parser,
+            },
+        ).fetchone()[0]
+        conn.execute("DELETE FROM article_images WHERE article_id = %s", (article_id,))
+        with conn.cursor() as cur:
+            cur.executemany(
+                """
+                INSERT INTO article_images (article_id, url, caption, alt, is_main, position)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                """,
+                [(article_id, i.url, i.caption, i.alt, i.is_main, pos) for pos, i in enumerate(article.images)],
+            )
+    return article_id
+
+
+def parse_pending(
+    conn: psycopg.Connection, limit: int, domain_id: int | None = None, reparse: bool = False
+) -> tuple[int, int, int]:
+    """A letöltött, de még fel nem dolgozott (reparse esetén az összes) article/page linket feldolgozza.
+
+    Visszaadja: (cikk, nem cikk, hibás).
+    """
+    rows = conn.execute(
+        """
+        SELECT l.id, l.url
+        FROM links l
+        LEFT JOIN articles a ON a.link_id = l.id
+        WHERE l.downloaded_at IS NOT NULL AND l.type = ANY(%(types)s)
+          AND (%(reparse)s OR a.id IS NULL)
+          AND (%(domain_id)s::bigint IS NULL OR l.domain_id = %(domain_id)s)
+        ORDER BY l.id
+        LIMIT %(limit)s
+        """,
+        {"types": list(PARSABLE_TYPES), "reparse": reparse, "domain_id": domain_id, "limit": limit},
+    ).fetchall()
+    ok = skipped = failed = 0
+    for link_id, url in rows:
+        try:
+            with conn.transaction():
+                if parse_link(conn, link_id):
+                    ok += 1
+                else:
+                    skipped += 1
+        except Exception as exc:
+            failed += 1
+            log.warning("HIBA  feldolgozás %s: %s", url, exc)
+    return ok, skipped, failed
+
+
+def reclassify_links(conn: psycopg.Connection, domain_id: int | None = None) -> int:
+    """A "page" típusú linkek típusát a parserek URL-szabályai alapján újra megállapítja.
+
+    Visszaadja a módosított linkek számát.
+    """
+    rows = conn.execute(
+        "SELECT id, url FROM links WHERE type = 'page' AND (%(d)s::bigint IS NULL OR domain_id = %(d)s)",
+        {"d": domain_id},
+    ).fetchall()
+    changed = [(new, link_id) for link_id, url in rows if (new := classify_link(url)) != "page"]
+    if changed:
+        with conn.cursor() as cur:
+            cur.executemany("UPDATE links SET type = %s WHERE id = %s", changed)
+    return len(changed)
+
+
+ARTICLE_LIST_COLUMNS = """
+    a.id, a.link_id, a.url, a.title, a.lead, a.authors, a.published_at, a.section, a.parser, a.parsed_at,
+    d.host AS domain,
+    (SELECT i.url FROM article_images i WHERE i.article_id = a.id ORDER BY i.position LIMIT 1) AS image_url,
+    (SELECT count(*) FROM article_images i WHERE i.article_id = a.id) AS image_count
+"""
+
+
+def list_articles(
+    conn: psycopg.Connection, limit: int, offset: int, domain_id: int | None = None, q: str | None = None
+) -> tuple[list[dict], int]:
+    """Cikkek a legfrissebb megjelenésű elöl, opcionálisan domainre és címre/leadre (q) szűrve.
+
+    Visszaadja: (cikkek, összes darabszám a szűrés után).
+    """
+    where = "(%(domain_id)s::bigint IS NULL OR a.domain_id = %(domain_id)s)"
+    if q:
+        where += " AND (a.title ILIKE %(q)s OR a.lead ILIKE %(q)s)"
+    params = {
+        "domain_id": domain_id,
+        "q": f"%{q}%" if q else None,
+        "limit": limit,
+        "offset": offset,
+    }
+    cur = conn.cursor(row_factory=dict_row)
+    total = cur.execute(f"SELECT count(*) AS n FROM articles a WHERE {where}", params).fetchone()["n"]
+    rows = cur.execute(
+        f"""
+        SELECT {ARTICLE_LIST_COLUMNS}
+        FROM articles a JOIN domains d ON d.id = a.domain_id
+        WHERE {where}
+        ORDER BY a.published_at DESC NULLS LAST, a.id DESC
+        LIMIT %(limit)s OFFSET %(offset)s
+        """,
+        params,
+    ).fetchall()
+    return rows, total
+
+
+def get_article(conn: psycopg.Connection, article_id: int) -> dict | None:
+    """Egy cikk teljes tartalommal és a képeivel."""
+    cur = conn.cursor(row_factory=dict_row)
+    article = cur.execute(
+        f"""
+        SELECT {ARTICLE_LIST_COLUMNS}, a.content, a.modified_at, a.tags, a.language
+        FROM articles a JOIN domains d ON d.id = a.domain_id
+        WHERE a.id = %s
+        """,
+        (article_id,),
+    ).fetchone()
+    if article:
+        article["images"] = cur.execute(
+            "SELECT url, caption, alt, is_main FROM article_images WHERE article_id = %s ORDER BY position",
+            (article_id,),
+        ).fetchall()
+    return article

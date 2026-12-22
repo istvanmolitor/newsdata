@@ -19,12 +19,23 @@ export const api = {
   getDomain: (host) => request(`/domains/${encodeURIComponent(host)}`),
   createDomain: (host) => request('/domains', { method: 'POST', body: { host } }),
   deleteDomain: (host) => request(`/domains/${encodeURIComponent(host)}`, { method: 'DELETE' }),
-  listLinks: (host, { status, limit, offset }) => {
+  listLinks: (host, { status, type, limit, offset }) => {
     const params = new URLSearchParams({ limit, offset })
     if (status) params.set('status', status)
+    if (type) params.set('type', type)
     return request(`/domains/${encodeURIComponent(host)}/links?${params}`)
   },
   addLinks: (urls, download) => request('/links', { method: 'POST', body: { urls, download } }),
+  listArticles: ({ domain, q, limit, offset }) => {
+    const params = new URLSearchParams({ limit, offset })
+    if (domain) params.set('domain', domain)
+    if (q) params.set('q', q)
+    return request(`/articles?${params}`)
+  },
+  getArticle: (id) => request(`/articles/${id}`),
+  parseLink: (linkId) => request(`/links/${linkId}/parse`, { method: 'POST' }),
+  parseDomainArticles: (host, reparse = false) =>
+    request(`/domains/${encodeURIComponent(host)}/articles/parse?reparse=${reparse}`, { method: 'POST' }),
   listFeeds: (host) => request(host ? `/domains/${encodeURIComponent(host)}/feeds` : '/feeds'),
   createFeed: (host, url) =>
     request(`/domains/${encodeURIComponent(host)}/feeds`, { method: 'POST', body: { url } }),

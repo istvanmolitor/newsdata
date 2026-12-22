@@ -8,7 +8,8 @@ API_PORT ?= 8000
 WEB_PORT ?= 5173
 
 .PHONY: help install install-backend install-frontend db db-stop db-logs start \
-        backend frontend dev build clean add download save feed-add feeds
+        backend frontend dev build clean add download save feed-add feeds \
+        parse reclassify parsers
 
 help: ## Elérhető parancsok listája
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
@@ -81,8 +82,8 @@ clean: ## Virtualenv, node_modules és build törlése
 
 # --- CLI ---------------------------------------------------------------------
 
-add: ## Linkek felvétele: make add URLS="https://..." vagy make add FILE=linkek.txt
-	cd backend && $(VPY) -m newsdata.cli add $(URLS) $(if $(FILE),-f $(abspath $(FILE)))
+add: ## Linkek felvétele: make add URLS="https://..." vagy make add FILE=linkek.txt [TYPE=article]
+	cd backend && $(VPY) -m newsdata.cli add $(URLS) $(if $(FILE),-f $(abspath $(FILE))) $(if $(TYPE),-t $(TYPE))
 
 download: ## Várakozó linkek letöltése: make download LIMIT=100
 	cd backend && $(VPY) -m newsdata.cli download $(or $(LIMIT),100)
@@ -95,3 +96,12 @@ feed-add: ## RSS csatorna regisztrálása: make feed-add DOMAIN=index.hu URL=htt
 
 feeds: ## Csatornák lekérése, új linkek felvétele: make feeds [DOMAIN=index.hu] [DOWNLOAD=1]
 	cd backend && $(VPY) -m newsdata.cli feeds $(if $(DOMAIN),-d $(DOMAIN)) $(if $(DOWNLOAD),--download)
+
+parse: ## Letöltött cikkek feldolgozása: make parse [LIMIT=1000] [DOMAIN=index.hu] [REPARSE=1]
+	cd backend && $(VPY) -m newsdata.cli parse $(or $(LIMIT),1000) $(if $(DOMAIN),-d $(DOMAIN)) $(if $(REPARSE),--reparse)
+
+reclassify: ## A page típusú linkek típusának újbóli megállapítása: make reclassify [DOMAIN=index.hu]
+	cd backend && $(VPY) -m newsdata.cli reclassify $(if $(DOMAIN),-d $(DOMAIN))
+
+parsers: ## A regisztrált domain parserek listája
+	cd backend && $(VPY) -m newsdata.cli parsers

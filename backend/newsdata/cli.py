@@ -8,6 +8,7 @@ import logging
 import sys
 
 from . import repository as repo
+from .parsers import LINK_TYPES, registered_parsers
 from .scraper import normalize_host, validate_url
 
 
@@ -35,7 +36,7 @@ def cmd_add(args: argparse.Namespace) -> int:
     with repo.connect() as conn:
         for url in urls:
             try:
-                _, _, is_new = repo.ensure_link(conn, validate_url(url))
+                _, _, is_new = repo.ensure_link(conn, validate_url(url), args.type)
             except ValueError as exc:
                 print(exc, file=sys.stderr)
                 invalid += 1
@@ -87,6 +88,47 @@ def cmd_feeds(args: argparse.Namespace) -> int:
     return 0 if errors == 0 else 1
 
 
+def find_domain_id(conn, domain: str | None) -> int | None:
+    """A -d/--domain kapcsoló domainjének id-ja. LookupError, ha ismeretlen."""
+    if not domain:
+        return None
+    found = repo.find_domain(conn, normalize_host(domain))
+    if not found:
+        raise LookupError(f"Ismeretlen domain: {domain}")
+    return found[0]
+
+
+def cmd_parse(args: argparse.Namespace) -> int:
+    with repo.connect() as conn:
+        try:
+            domain_id = find_domain_id(conn, args.domain)
+        except LookupError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        ok, skipped, failed = repo.parse_pending(conn, args.limit, domain_id, args.reparse)
+    print(f"Feldolgozva: {ok} cikk, {skipped} nem cikk, {failed} hibás")
+    return 0 if failed == 0 else 1
+
+
+def cmd_reclassify(args: argparse.Namespace) -> int:
+    with repo.connect() as conn:
+        try:
+            domain_id = find_domain_id(conn, args.domain)
+        except LookupError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        changed = repo.reclassify_links(conn, domain_id)
+    print(f"{changed} link típusa módosult")
+    return 0
+
+
+def cmd_parsers(_: argparse.Namespace) -> int:
+    for host, name in registered_parsers().items():
+        print(f"{host:30} {name}")
+    print(f"{'(minden más)':30} GenericParser")
+    return 0
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     parser = argparse.ArgumentParser(description="newsdata parancsok")
@@ -99,6 +141,7 @@ def main() -> int:
     add = subparsers.add_parser("add", help="Linkek felvétele letöltendőként")
     add.add_argument("urls", nargs="*", help="Egy vagy több URL")
     add.add_argument("-f", "--file", help="Fájl, soronként egy URL-lel")
+    add.add_argument("-t", "--type", choices=LINK_TYPES, help="A linkek típusa (alapból a domain parsere dönti el)")
     add.set_defaults(func=cmd_add)
 
     download = subparsers.add_parser("download", help="Még le nem töltött linkek letöltése")
@@ -114,6 +157,19 @@ def main() -> int:
     feeds.add_argument("-d", "--domain", help="Csak ennek a domainnek a csatornái")
     feeds.add_argument("--download", action="store_true", help="Az új linkek azonnali letöltése")
     feeds.set_defaults(func=cmd_feeds)
+
+    parse = subparsers.add_parser("parse", help="A letöltött cikkek feldolgozása az articles táblába")
+    parse.add_argument("limit", type=int, nargs="?", default=1000, help="Legfeljebb ennyi linket dolgoz fel")
+    parse.add_argument("-d", "--domain", help="Csak ennek a domainnek a linkjei")
+    parse.add_argument("--reparse", action="store_true", help="A már feldolgozott cikkeket is újra feldolgozza")
+    parse.set_defaults(func=cmd_parse)
+
+    reclassify = subparsers.add_parser("reclassify", help="A page típusú linkek típusának újbóli megállapítása")
+    reclassify.add_argument("-d", "--domain", help="Csak ennek a domainnek a linkjei")
+    reclassify.set_defaults(func=cmd_reclassify)
+
+    parsers = subparsers.add_parser("parsers", help="A regisztrált domain parserek listája")
+    parsers.set_defaults(func=cmd_parsers)
 
     args = parser.parse_args()
     with repo.connect() as conn:

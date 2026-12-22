@@ -8,7 +8,10 @@ from urllib.parse import urlparse
 
 from .config import HTML_DIR, TIMEOUT, USER_AGENT
 
-SCRIPT_RE = re.compile(r"<script\b[^>]*>.*?</script\s*>|<script\b[^>]*/>", re.IGNORECASE | re.DOTALL)
+# A JSON-LD scripteket (strukturált adat, nem futtatható kód) megtartjuk, a parserek használják
+SCRIPT_RE = re.compile(
+    r"<script\b(?![^>]*application/ld\+json)[^>]*>.*?</script\s*>|<script\b[^>]*/>", re.IGNORECASE | re.DOTALL
+)
 
 
 def domain_host(url: str) -> str:

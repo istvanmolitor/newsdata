@@ -35,3 +35,43 @@ CREATE TABLE IF NOT EXISTS feeds (
 );
 
 CREATE INDEX IF NOT EXISTS feeds_domain_idx ON feeds (domain_id);
+
+-- A link típusa; a meglévő adatbázisokban az oszlopot az ALTER veszi fel
+ALTER TABLE links ADD COLUMN IF NOT EXISTS type TEXT NOT NULL DEFAULT 'page'
+    CHECK (type IN ('article', 'page', 'rss', 'sitemap', 'robotstxt'));
+
+CREATE INDEX IF NOT EXISTS links_domain_type_idx ON links (domain_id, type);
+
+-- A parserek által feldolgozott cikkek, linkenként legfeljebb egy
+CREATE TABLE IF NOT EXISTS articles (
+    id           BIGSERIAL PRIMARY KEY,
+    link_id      BIGINT NOT NULL UNIQUE REFERENCES links (id) ON DELETE CASCADE,
+    domain_id    BIGINT NOT NULL REFERENCES domains (id) ON DELETE CASCADE,
+    url          TEXT NOT NULL,
+    title        TEXT NOT NULL,
+    lead         TEXT,
+    content      TEXT,                          -- sima szöveg, a bekezdések között üres sor
+    authors      TEXT[] NOT NULL DEFAULT '{}',
+    published_at TIMESTAMPTZ,
+    modified_at  TIMESTAMPTZ,
+    section      TEXT,                          -- rovat
+    tags         TEXT[] NOT NULL DEFAULT '{}',
+    language     TEXT,
+    parser       TEXT NOT NULL,                 -- a feldolgozó parser osztály neve
+    parsed_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS articles_domain_published_idx ON articles (domain_id, published_at DESC);
+
+-- A cikkek képeinek linkjei (a képeket nem töltjük le)
+CREATE TABLE IF NOT EXISTS article_images (
+    id         BIGSERIAL PRIMARY KEY,
+    article_id BIGINT NOT NULL REFERENCES articles (id) ON DELETE CASCADE,
+    url        TEXT NOT NULL,
+    caption    TEXT,
+    alt        TEXT,
+    is_main    BOOLEAN NOT NULL DEFAULT false,  -- a cikk fő (borító) képe
+    position   INTEGER NOT NULL,                -- sorrend a cikkben, 0-tól
+    UNIQUE (article_id, url)
+);

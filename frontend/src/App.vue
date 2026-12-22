@@ -3,6 +3,7 @@
     <span class="brand">newsdata</span>
     <nav>
       <RouterLink to="/" exact-active-class="active">Domainek</RouterLink>
+      <RouterLink to="/articles" active-class="active">Cikkek</RouterLink>
       <RouterLink to="/links/new" active-class="active">Linkek beküldése</RouterLink>
       <RouterLink to="/feeds" active-class="active">RSS csatornák</RouterLink>
     </nav>

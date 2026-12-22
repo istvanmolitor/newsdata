@@ -12,6 +12,10 @@ const PAGE_SIZE = 50
 const domain = ref(null)
 const links = ref({ items: [], total: 0 })
 const status = ref('')
+const type = ref('')
+const TYPES = { article: 'cikk', page: 'oldal', rss: 'RSS', sitemap: 'sitemap', robotstxt: 'robots.txt' }
+const parsing = ref(false)
+const parseMessage = ref('')
 const offset = ref(0)
 const error = ref('')
 const loading = ref(false)
@@ -29,7 +33,12 @@ async function load() {
   try {
     const [d, l] = await Promise.all([
       api.getDomain(props.host),
-      api.listLinks(props.host, { status: status.value, limit: PAGE_SIZE, offset: offset.value }),
+      api.listLinks(props.host, {
+        status: status.value,
+        type: type.value,
+        limit: PAGE_SIZE,
+        offset: offset.value,
+      }),
     ])
     domain.value = d
     links.value = l
@@ -37,6 +46,20 @@ async function load() {
     error.value = e.message
   } finally {
     loading.value = false
+  }
+}
+
+async function parseArticles() {
+  parsing.value = true
+  parseMessage.value = ''
+  try {
+    const r = await api.parseDomainArticles(props.host)
+    parseMessage.value = `Feldolgozva: ${r.parsed} cikk, ${r.skipped} nem cikk, ${r.failed} hibás`
+    await load()
+  } catch (e) {
+    error.value = e.message
+  } finally {
+    parsing.value = false
   }
 }
 
@@ -59,10 +82,10 @@ async function removeDomain() {
   }
 }
 
-watch(status, () => {
+watch([status, type], () => {
   offset.value = 0
 })
-watch(() => [props.host, status.value, offset.value], load, { immediate: true })
+watch(() => [props.host, status.value, type.value, offset.value], load, { immediate: true })
 </script>
 
 <template>
@@ -80,6 +103,16 @@ watch(() => [props.host, status.value, offset.value], load, { immediate: true })
       <div class="stat ok"><span>{{ domain.downloaded }}</span>letöltve</div>
       <div class="stat warn"><span>{{ domain.pending }}</span>várakozik</div>
       <div class="stat err"><span>{{ domain.failed }}</span>sikertelen</div>
+      <RouterLink class="stat" :to="{ name: 'articles', query: { domain: host } }">
+        <span>{{ domain.articles }}</span>cikk →
+      </RouterLink>
+    </div>
+
+    <div class="toolbar">
+      <button class="secondary" :disabled="parsing" @click="parseArticles">
+        {{ parsing ? 'Feldolgozás…' : 'Letöltött cikkek feldolgozása' }}
+      </button>
+      <span v-if="parseMessage" class="muted small">{{ parseMessage }}</span>
     </div>
 
     <FeedsCard :host="host" @imported="load" />
@@ -114,6 +147,13 @@ watch(() => [props.host, status.value, offset.value], load, { immediate: true })
             <option value="failed">sikertelen</option>
           </select>
         </label>
+        <label>
+          Típus:
+          <select v-model="type">
+            <option value="">mind</option>
+            <option v-for="(label, value) in TYPES" :key="value" :value="value">{{ label }}</option>
+          </select>
+        </label>
         <button class="secondary" @click="load" :disabled="loading">Frissítés</button>
       </div>
 
@@ -122,6 +162,7 @@ watch(() => [props.host, status.value, offset.value], load, { immediate: true })
         <thead>
           <tr>
             <th>URL</th>
+            <th>Típus</th>
             <th>Állapot</th>
             <th class="num">Próba</th>
             <th>Letöltve</th>
@@ -133,7 +174,11 @@ watch(() => [props.host, status.value, offset.value], load, { immediate: true })
             <td class="url">
               <a :href="l.url" target="_blank" rel="noopener noreferrer">{{ l.url }}</a>
               <div v-if="l.last_error" class="error-text">{{ l.last_error }}</div>
+              <RouterLink v-if="l.article_id" :to="{ name: 'article', params: { id: l.article_id } }" class="small">
+                cikk megnyitása →
+              </RouterLink>
             </td>
+            <td><span class="badge" :class="`type-${l.type}`">{{ TYPES[l.type] ?? l.type }}</span></td>
             <td><StatusBadge :status="l.status" /></td>
             <td class="num">{{ l.attempts }}</td>
             <td class="nowrap">{{ formatDate(l.downloaded_at) }}</td>

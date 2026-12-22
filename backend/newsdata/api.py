@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from . import repository as repo
 from .config import CORS_ORIGINS
+from .parsers import LinkType, ParseError, registered_parsers
 from .scraper import normalize_host, validate_url
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -46,6 +47,7 @@ class DomainStats(BaseModel):
     downloaded: int
     pending: int  # még letöltésre vár
     failed: int  # MAX_ATTEMPTS-szer sikertelen, nem próbáljuk újra
+    articles: int  # feldolgozott cikkek
 
 
 class DomainCreate(BaseModel):
@@ -59,6 +61,8 @@ class DomainCreated(DomainStats):
 class Link(BaseModel):
     id: int
     url: str
+    type: LinkType
+    article_id: int | None  # a feldolgozott cikk, ha van
     status: Literal["downloaded", "pending", "failed"]
     file_path: str | None
     downloaded_at: datetime | None
@@ -77,11 +81,13 @@ class LinkPage(BaseModel):
 class LinksCreate(BaseModel):
     urls: list[str] = Field(max_length=MAX_URLS_PER_REQUEST)
     download: bool = Field(False, description="Az új linkek letöltése azonnal, a háttérben")
+    type: LinkType | None = Field(None, description="Az új linkek típusa; ha nincs megadva, a domain parsere dönti el")
 
 
 class LinkResult(BaseModel):
     url: str
     status: Literal["added", "existing", "invalid"]
+    type: LinkType | None = None
     domain: str | None = None
     error: str | None = None
 
@@ -128,6 +134,50 @@ class FeedImports(BaseModel):
     feeds: list[FeedImport]
     added: int
     download_started: bool
+
+
+class ArticleImage(BaseModel):
+    url: str
+    caption: str | None
+    alt: str | None
+    is_main: bool
+
+
+class ArticleSummary(BaseModel):
+    id: int
+    link_id: int
+    domain: str
+    url: str
+    title: str
+    lead: str | None
+    authors: list[str]
+    published_at: datetime | None
+    section: str | None
+    image_url: str | None  # az első (fő) kép
+    image_count: int
+    parser: str
+    parsed_at: datetime
+
+
+class Article(ArticleSummary):
+    content: str | None
+    modified_at: datetime | None
+    tags: list[str]
+    language: str | None
+    images: list[ArticleImage]
+
+
+class ArticlePage(BaseModel):
+    items: list[ArticleSummary]
+    total: int
+    limit: int
+    offset: int
+
+
+class ParseResult(BaseModel):
+    parsed: int  # cikként feldolgozva
+    skipped: int  # nem cikk
+    failed: int
 
 
 # --- Segédfüggvények ---------------------------------------------------------
@@ -211,12 +261,13 @@ def domain_link_count(domain: str) -> dict:
 def domain_links(
     domain: str,
     status: Literal["downloaded", "pending", "failed"] | None = None,
+    type: LinkType | None = None,
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
 ) -> dict:
-    """A domain linkjei, legújabb elöl, opcionálisan állapot szerint szűrve."""
+    """A domain linkjei, legújabb elöl, opcionálisan állapot és típus szerint szűrve."""
     with repo.connect() as conn:
-        items, total = repo.list_links(conn, require_domain(conn, domain), status, limit, offset)
+        items, total = repo.list_links(conn, require_domain(conn, domain), status, limit, offset, type)
     return {"items": items, "total": total, "limit": limit, "offset": offset}
 
 
@@ -235,14 +286,20 @@ def create_links(body: LinksCreate, background: BackgroundTasks) -> dict:
             seen.add(raw)
             try:
                 url = validate_url(raw)
-                link_id, _, is_new = repo.ensure_link(conn, url)
+                link_type = body.type or repo.classify_link(url)
+                link_id, _, is_new = repo.ensure_link(conn, url, link_type)
             except ValueError as exc:
                 results.append({"url": raw, "status": "invalid", "error": str(exc)})
                 continue
             if is_new:
                 new_ids.append(link_id)
             results.append(
-                {"url": url, "status": "added" if is_new else "existing", "domain": normalize_host(url)}
+                {
+                    "url": url,
+                    "status": "added" if is_new else "existing",
+                    "domain": normalize_host(url),
+                    "type": link_type if is_new else None,
+                }
             )
 
     download_started = body.download and bool(new_ids)
@@ -315,6 +372,72 @@ def fetch_feed(feed_id: int, background: BackgroundTasks, download: bool = False
             raise HTTPException(status_code=404, detail=f"Ismeretlen csatorna: {feed_id}")
         result = {"id": feed_id, "url": feed["url"], **repo.import_feed(conn, feed_id)}
     return import_feeds([result], download, background)
+
+
+# --- Cikkek ---
+
+
+@api.get("/parsers", response_model=dict[str, str])
+def list_parsers() -> dict:
+    """A domainekhez regisztrált parserek (host -> osztálynév). A többi domainre a GenericParser vonatkozik."""
+    return registered_parsers()
+
+
+@api.get("/articles", response_model=ArticlePage)
+def list_articles(
+    domain: str | None = None,
+    q: str | None = Query(None, description="Keresés a címben és a leadben"),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+) -> dict:
+    """A feldolgozott cikkek, a legfrissebb megjelenésű elöl, opcionálisan domainre és szövegre szűrve."""
+    with repo.connect() as conn:
+        domain_id = require_domain(conn, domain) if domain else None
+        items, total = repo.list_articles(conn, limit, offset, domain_id, (q or "").strip() or None)
+    return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+
+@api.get("/domains/{domain}/articles", response_model=ArticlePage)
+def domain_articles(
+    domain: str, limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)
+) -> dict:
+    """A domain feldolgozott cikkei, a legfrissebb megjelenésű elöl."""
+    return list_articles(domain=domain, q=None, limit=limit, offset=offset)
+
+
+@api.post("/domains/{domain}/articles/parse", response_model=ParseResult)
+def parse_domain_articles(
+    domain: str, limit: int = Query(500, ge=1, le=5000), reparse: bool = False
+) -> dict:
+    """A domain letöltött, még fel nem dolgozott (reparse=true esetén az összes) cikkének feldolgozása."""
+    with repo.connect() as conn:
+        parsed, skipped, failed = repo.parse_pending(conn, limit, require_domain(conn, domain), reparse)
+    return {"parsed": parsed, "skipped": skipped, "failed": failed}
+
+
+@api.get("/articles/{article_id}", response_model=Article)
+def get_article(article_id: int) -> dict:
+    """Egy cikk teljes szöveggel és a képeivel."""
+    with repo.connect() as conn:
+        article = repo.get_article(conn, article_id)
+    if not article:
+        raise HTTPException(status_code=404, detail=f"Ismeretlen cikk: {article_id}")
+    return article
+
+
+@api.post("/links/{link_id}/parse", response_model=Article)
+def parse_link(link_id: int) -> dict:
+    """Egy letöltött link (újra)feldolgozása a domain parserével."""
+    with repo.connect() as conn:
+        try:
+            article_id = repo.parse_link(conn, link_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ParseError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if article_id is None:
+            raise HTTPException(status_code=422, detail="A link nem cikk (típusa vagy a tartalma alapján)")
+        return repo.get_article(conn, article_id)
 
 
 app.include_router(api)

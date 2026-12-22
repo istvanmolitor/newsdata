@@ -1,0 +1,111 @@
+<script setup>
+import { computed, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import { api, formatDate } from '../api'
+
+const props = defineProps({ id: { type: String, required: true } })
+const router = useRouter()
+
+const article = ref(null)
+const error = ref('')
+const loading = ref(false)
+const reparsing = ref(false)
+
+const mainImage = computed(() => article.value?.images.find((i) => i.is_main))
+const bodyImages = computed(() => article.value?.images.filter((i) => !i.is_main) ?? [])
+const paragraphs = computed(() => (article.value?.content ?? '').split(/\n{2,}/).filter(Boolean))
+
+async function load() {
+  loading.value = true
+  error.value = ''
+  try {
+    article.value = await api.getArticle(props.id)
+  } catch (e) {
+    error.value = e.message
+  } finally {
+    loading.value = false
+  }
+}
+
+async function reparse() {
+  reparsing.value = true
+  error.value = ''
+  try {
+    article.value = await api.parseLink(article.value.link_id)
+  } catch (e) {
+    error.value = e.message
+  } finally {
+    reparsing.value = false
+  }
+}
+
+function back() {
+  // Ha a listáról jöttünk, oda lépünk vissza (megmarad a lapozás és a szűrés)
+  if (window.history.state?.back) router.back()
+  else router.push({ name: 'articles' })
+}
+
+watch(() => props.id, load, { immediate: true })
+</script>
+
+<template>
+  <p><a href="#" @click.prevent="back">← Cikkek</a></p>
+
+  <p v-if="error" class="message message-error">{{ error }}</p>
+  <p v-if="loading && !article" class="muted">Betöltés…</p>
+
+  <article v-if="article" class="card article-show">
+    <p class="meta">
+      <RouterLink :to="{ name: 'articles', query: { domain: article.domain } }">{{ article.domain }}</RouterLink>
+      <span v-if="article.section">{{ article.section }}</span>
+      <span>{{ formatDate(article.published_at) }}</span>
+      <span v-if="article.modified_at && article.modified_at !== article.published_at">
+        módosítva: {{ formatDate(article.modified_at) }}
+      </span>
+    </p>
+    <h1>{{ article.title }}</h1>
+    <p v-if="article.authors.length" class="muted">{{ article.authors.join(', ') }}</p>
+
+    <figure v-if="mainImage" class="main-image">
+      <img :src="mainImage.url" :alt="mainImage.alt ?? ''" referrerpolicy="no-referrer" />
+      <figcaption v-if="mainImage.caption">{{ mainImage.caption }}</figcaption>
+    </figure>
+
+    <p v-if="article.lead" class="article-lead">{{ article.lead }}</p>
+
+    <div class="article-body">
+      <p v-for="(p, i) in paragraphs" :key="i">{{ p }}</p>
+      <p v-if="!paragraphs.length" class="muted">A parser nem talált szöveget a cikkben.</p>
+    </div>
+
+    <section v-if="bodyImages.length">
+      <h2>Képek ({{ bodyImages.length }})</h2>
+      <div class="image-grid">
+        <figure v-for="img in bodyImages" :key="img.url">
+          <a :href="img.url" target="_blank" rel="noopener noreferrer">
+            <img :src="img.url" :alt="img.alt ?? ''" loading="lazy" referrerpolicy="no-referrer" />
+          </a>
+          <figcaption v-if="img.caption || img.alt">{{ img.caption || img.alt }}</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <p v-if="article.tags.length" class="tags">
+      <span v-for="t in article.tags" :key="t" class="badge">{{ t }}</span>
+    </p>
+
+    <dl class="article-info">
+      <dt>Eredeti</dt>
+      <dd class="url"><a :href="article.url" target="_blank" rel="noopener noreferrer">{{ article.url }}</a></dd>
+      <dt>Parser</dt>
+      <dd>{{ article.parser }}</dd>
+      <dt>Feldolgozva</dt>
+      <dd>{{ formatDate(article.parsed_at) }}</dd>
+      <dt>Nyelv</dt>
+      <dd>{{ article.language ?? '–' }}</dd>
+    </dl>
+    <button class="secondary" :disabled="reparsing" @click="reparse">
+      {{ reparsing ? 'Feldolgozás…' : 'Újrafeldolgozás' }}
+    </button>
+  </article>
+</template>
