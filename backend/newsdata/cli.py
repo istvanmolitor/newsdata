@@ -159,6 +159,20 @@ def cmd_persons(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_wiki(args: argparse.Namespace) -> int:
+    with repo.connect() as conn:
+        counts, new_links = repo.link_pending_persons(conn, args.limit, args.recheck)
+        print(
+            f"Wikipédia: {counts['found']} megtalálva, {counts['not_found']} nincs szócikk, "
+            f"{counts['disambiguation']} egyértelműsítő lap, {counts['not_person']} nem személy, "
+            f"{counts['error']} hibás; {len(new_links)} új person-wiki link"
+        )
+        if args.download and new_links:
+            ok, failed = repo.download_pending(conn, len(new_links), only_ids=new_links)
+            print(f"Letöltés: {ok} sikeres, {failed} sikertelen")
+    return 0 if counts["error"] == 0 else 1
+
+
 def cmd_parsers(_: argparse.Namespace) -> int:
     for host, name in registered_parsers().items():
         print(f"{host:30} {name}")
@@ -224,6 +238,16 @@ def main() -> int:
     persons.add_argument("-d", "--domain", help="Csak ennek a domainnek a cikkei")
     persons.add_argument("--rebuild", action="store_true", help="A már feldolgozott cikkeket is újra feldolgozza")
     persons.set_defaults(func=cmd_persons)
+
+    wiki = subparsers.add_parser(
+        "wiki",
+        help="A személyek Wikipédia-szócikkének megkeresése: kitölti a linkjüket, a szócikket person-wiki "
+        "linkként felveszi letöltendőként, és lementi a képét a data/persons mappába",
+    )
+    wiki.add_argument("limit", type=int, nargs="?", default=1000, help="Legfeljebb ennyi személyt keres")
+    wiki.add_argument("--recheck", action="store_true", help="A már keresett személyeket is újra keresi")
+    wiki.add_argument("--download", action="store_true", help="Az új szócikkek azonnali letöltése (és feldolgozása)")
+    wiki.set_defaults(func=cmd_wiki)
 
     parsers = subparsers.add_parser("parsers", help="A regisztrált domain parserek listája")
     parsers.set_defaults(func=cmd_parsers)

@@ -109,6 +109,9 @@ a.stat:hover { text-decoration: none; border-color: var(--primary); }
 
 .badge.type-article { background: #e0e7ff; color: #3730a3; }
 .badge.type-page { background: #f1f5f9; color: var(--muted); }
+.badge.type-person-wiki { background: #dcfce7; color: #166534; }
+.person-photo { float: right; max-width: 180px; max-height: 240px; margin: 0 0 1rem 1rem; border-radius: 6px; }
+.person-thumb { width: 32px; height: 32px; object-fit: cover; border-radius: 50%; vertical-align: middle; margin-right: 0.5rem; }
 .badge.type-rss, .badge.type-sitemap, .badge.type-robotstxt { background: #fae8ff; color: #86198f; }
 
 /* Cikklista */

@@ -38,7 +38,21 @@ CREATE INDEX IF NOT EXISTS feeds_domain_idx ON feeds (domain_id);
 
 -- A link típusa; a meglévő adatbázisokban az oszlopot az ALTER veszi fel
 ALTER TABLE links ADD COLUMN IF NOT EXISTS type TEXT NOT NULL DEFAULT 'page'
-    CHECK (type IN ('article', 'page', 'rss', 'sitemap', 'robotstxt'));
+    CHECK (type IN ('article', 'page', 'rss', 'sitemap', 'robotstxt', 'person-wiki'));
+
+-- A később felvett típusok miatt a CHECK feltételt a meglévő adatbázisokban is frissítjük
+-- (person-wiki: egy személy Wikipédia-szócikke, make wiki)
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'links_type_check' AND pg_get_constraintdef(oid) LIKE '%person-wiki%'
+    ) THEN
+        ALTER TABLE links DROP CONSTRAINT IF EXISTS links_type_check;
+        ALTER TABLE links ADD CONSTRAINT links_type_check
+            CHECK (type IN ('article', 'page', 'rss', 'sitemap', 'robotstxt', 'person-wiki'));
+    END IF;
+END $$;
 
 CREATE INDEX IF NOT EXISTS links_domain_type_idx ON links (domain_id, type);
 
@@ -135,3 +149,30 @@ CREATE INDEX IF NOT EXISTS article_persons_person_idx ON article_persons (person
 
 -- A személyek kigyűjtésének ideje; ha a cikket azóta újraelemeztük (nlp_at későbbi), újra feldolgozzuk
 ALTER TABLE articles ADD COLUMN IF NOT EXISTS persons_at TIMESTAMPTZ;
+
+-- A Wikipédia a domainek között: ide kerülnek a személyek szócikkei (person-wiki linkek, make wiki)
+INSERT INTO domains (host, slug) VALUES ('hu.wikipedia.org', 'hu-wikipedia-org') ON CONFLICT DO NOTHING;
+
+-- A Wikipédia-keresés (make wiki) eredménye. wiki_status: NULL, amíg nem kerestük (vagy a linket azóta kézzel
+-- módosították); 'found': megvan; 'not_found': nincs ilyen című szócikk; 'disambiguation': egyértelműsítő lap;
+-- 'not_person': a szócikk nem emberről szól
+ALTER TABLE persons ADD COLUMN IF NOT EXISTS wiki_status TEXT
+    CHECK (wiki_status IN ('found', 'not_found', 'disambiguation', 'not_person'));
+ALTER TABLE persons ADD COLUMN IF NOT EXISTS wiki_checked_at TIMESTAMPTZ;
+
+CREATE INDEX IF NOT EXISTS persons_wiki_pending_idx ON persons (id) WHERE wiki_checked_at IS NULL;
+
+-- A személyek képei (a Wikipédia-szócikk fő képe); a képfájlok a data/persons mappába kerülnek
+CREATE TABLE IF NOT EXISTS person_images (
+    id         BIGSERIAL PRIMARY KEY,
+    person_id  BIGINT NOT NULL REFERENCES persons (id) ON DELETE CASCADE,
+    url        TEXT NOT NULL,                       -- az eredeti kép URL-je
+    file_path  TEXT NOT NULL,                       -- data/persons-hoz képest relatív útvonal
+    width      INTEGER,                             -- pixelben, NULL, ha a kép nem dekódolható
+    height     INTEGER,
+    source     TEXT NOT NULL DEFAULT 'wikipedia',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (person_id, url)
+);
+
+CREATE INDEX IF NOT EXISTS person_images_person_idx ON person_images (person_id);

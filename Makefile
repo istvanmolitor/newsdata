@@ -12,7 +12,7 @@ NLP_MODEL_WHEEL   := data/models/$(NLP_MODEL)-$(NLP_MODEL_VERSION)-py3-none-any.
 
 .PHONY: help install install-backend install-frontend install-nlp db db-stop db-logs start \
         backend frontend dev build clean add download save feed-add feeds \
-        parse reclassify faces nlp persons parsers
+        parse reclassify faces nlp persons wiki parsers
 
 help: ## Elérhető parancsok listája
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
@@ -125,6 +125,9 @@ nlp: ## A magyar cikkek nyelvi elemzése (HuSpaCy): make nlp [LIMIT=1000] [DOMAI
 
 persons: ## Az elemzett cikkek személyeinek felvétele: make persons [LIMIT=10000] [DOMAIN=index.hu] [REBUILD=1]
 	cd backend && $(VPY) -m newsdata.cli persons $(or $(LIMIT),10000) $(if $(DOMAIN),-d $(DOMAIN)) $(if $(REBUILD),--rebuild)
+
+wiki: ## A személyek Wikipédia-szócikke (link + kép): make wiki [LIMIT=1000] [RECHECK=1] [DOWNLOAD=1]
+	cd backend && $(VPY) -m newsdata.cli wiki $(or $(LIMIT),1000) $(if $(RECHECK),--recheck) $(if $(DOWNLOAD),--download)
 
 parsers: ## A regisztrált domain parserek listája
 	cd backend && $(VPY) -m newsdata.cli parsers

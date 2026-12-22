@@ -1,20 +1,24 @@
 """Adatbázis-műveletek."""
 
+import hashlib
 import logging
 import re
 import shutil
 from pathlib import Path
+from urllib.parse import urlparse
 
 import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from .config import DATABASE_URL, FACES_DIR, HTML_DIR, MAX_ATTEMPTS, PROJECT_ROOT
-from .faces import FaceError, detect_faces_in_url
+from .config import DATABASE_URL, FACES_DIR, HTML_DIR, MAX_ATTEMPTS, PERSON_IMAGES_DIR, PROJECT_ROOT, WIKI_LANG
+from .faces import FaceError, decode_image, detect_faces_in_url, fetch_image
 from .feeds import fetch_feed
 from .nlp import NlpError, analyze, is_hungarian
 from .parsers import ArticleDTO, LinkType, ParseError, get_parser
+from .parsers.wikipedia_org import wikipedia_title
 from .scraper import domain_host, save_html, slugify, validate_url
+from .wikipedia import find_page, is_human
 
 log = logging.getLogger(__name__)
 
@@ -370,13 +374,14 @@ def import_all_feeds(conn: psycopg.Connection, domain_id: int | None = None) -> 
 
 # --- Cikkek ------------------------------------------------------------------
 
-PARSABLE_TYPES = ("article", "page")
+# A person-wiki (személy Wikipédia-szócikke) linkekből is cikk lesz, a "page" linkekből csak, ha cikknek látszanak
+PARSABLE_TYPES = ("article", "page", "person-wiki")
 
 
 def parse_link(conn: psycopg.Connection, link_id: int) -> int | None:
     """A letöltött link HTML-jét a domain parserével feldolgozza, és a cikket elmenti.
 
-    Csak "article" és "page" típusú linkkel foglalkozik. Egy "page" link akkor számít cikknek, ha a
+    Csak "article", "page" és "person-wiki" típusú linkkel foglalkozik. Egy "page" link akkor számít cikknek, ha a
     parser a HTML alapján annak látja (og:type=article, NewsArticle JSON-LD); ilyenkor a típusa
     "article"-re változik. Visszaadja a cikk id-ját, vagy None-t, ha a link nem cikk.
     ParseError, ha a link cikk, de nem dolgozható fel.
@@ -966,6 +971,12 @@ def extract_pending_persons(
     return len(rows), links, created
 
 
+PERSON_COLUMNS = """
+    p.id, p.name, p.wikipedia_url, p.wiki_status, p.wiki_checked_at, p.created_at,
+    (SELECT pi.id FROM person_images pi WHERE pi.person_id = p.id ORDER BY pi.id LIMIT 1) AS image_id
+"""
+
+
 def list_persons(
     conn: psycopg.Connection, limit: int, offset: int, q: str | None = None
 ) -> tuple[list[dict], int]:
@@ -979,7 +990,7 @@ def list_persons(
     total = cur.execute(f"SELECT count(*) AS n FROM persons p WHERE {where}", params).fetchone()["n"]
     rows = cur.execute(
         f"""
-        SELECT p.id, p.name, p.wikipedia_url, p.created_at,
+        SELECT {PERSON_COLUMNS},
                count(ap.article_id) AS article_count, COALESCE(sum(ap.mentions), 0) AS mention_count
         FROM persons p LEFT JOIN article_persons ap ON ap.person_id = p.id
         WHERE {where}
@@ -994,8 +1005,8 @@ def list_persons(
 
 def get_person(conn: psycopg.Connection, person_id: int) -> dict | None:
     return conn.cursor(row_factory=dict_row).execute(
-        """
-        SELECT p.id, p.name, p.wikipedia_url, p.created_at,
+        f"""
+        SELECT {PERSON_COLUMNS},
                count(ap.article_id) AS article_count, COALESCE(sum(ap.mentions), 0) AS mention_count
         FROM persons p LEFT JOIN article_persons ap ON ap.person_id = p.id
         WHERE p.id = %s
@@ -1006,5 +1017,180 @@ def get_person(conn: psycopg.Connection, person_id: int) -> dict | None:
 
 
 def update_person(conn: psycopg.Connection, person_id: int, wikipedia_url: str | None) -> bool:
-    cur = conn.execute("UPDATE persons SET wikipedia_url = %s WHERE id = %s", (wikipedia_url, person_id))
-    return cur.rowcount > 0
+    """A Wikipédia link kézi beállítása. Ha a link megváltozott, a Wikipédia-keresés eredménye törlődik,
+    így a következő make wiki a szócikket felveszi a linkek közé, és lementi a képét; link nélkül a
+    Wikipédiáról származó képek is törlődnek."""
+    with conn.transaction():
+        row = conn.execute("SELECT wikipedia_url FROM persons WHERE id = %s FOR UPDATE", (person_id,)).fetchone()
+        if not row:
+            return False
+        if row[0] == wikipedia_url:
+            return True
+        conn.execute(
+            "UPDATE persons SET wikipedia_url = %s, wiki_status = NULL, wiki_checked_at = NULL WHERE id = %s",
+            (wikipedia_url, person_id),
+        )
+        removed = [] if wikipedia_url else delete_person_images(conn, person_id, source="wikipedia")
+    remove_person_image_files(removed)
+    return True
+
+
+# --- Személyek Wikipédia-szócikkei -----------------------------------------------
+
+
+def remove_person_image_files(paths: list[str]) -> None:
+    for rel in paths:
+        try:
+            (PERSON_IMAGES_DIR / rel).unlink(missing_ok=True)
+        except OSError as exc:
+            log.warning("A személy képe nem törölhető: %s (%s)", rel, exc)
+
+
+def delete_person_images(
+    conn: psycopg.Connection, person_id: int, source: str, keep_url: str | None = None
+) -> list[str]:
+    """Törli a személy adott forrásból származó képeinek sorait (keep_url kivételével). A fájlokat nem
+    törli, a törölt fájlok útvonalait adja vissza (remove_person_image_files, a tranzakció után)."""
+    return [
+        r[0]
+        for r in conn.execute(
+            """
+            DELETE FROM person_images
+            WHERE person_id = %s AND source = %s AND url IS DISTINCT FROM %s
+            RETURNING file_path
+            """,
+            (person_id, source, keep_url),
+        )
+    ]
+
+
+def person_image_file(conn: psycopg.Connection, image_id: int) -> Path | None:
+    """A személy képének fájlja, vagy None, ha nincs ilyen kép."""
+    row = conn.execute("SELECT file_path FROM person_images WHERE id = %s", (image_id,)).fetchone()
+    return PERSON_IMAGES_DIR / row[0] if row else None
+
+
+IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
+
+
+def save_person_image(conn: psycopg.Connection, person_id: int, url: str, source: str = "wikipedia") -> bool:
+    """Letölti a képet a data/persons/ mappába, és felveszi a person_images táblába; az ugyanabból a
+    forrásból származó korábbi képeket (pl. a szócikk régi képét) törli. Visszaadja, hogy új kép-e.
+    FaceError, ha a kép nem tölthető le."""
+    if conn.execute(
+        "SELECT 1 FROM person_images WHERE person_id = %s AND url = %s", (person_id, url)
+    ).fetchone():
+        return False
+
+    data = fetch_image(url)
+    try:
+        height, width = decode_image(data).shape[:2]
+    except FaceError:
+        width = height = None  # pl. SVG vagy GIF: elmentjük, de a mérete ismeretlen
+    ext = Path(urlparse(url).path).suffix.lower()
+    ext = ".jpg" if ext == ".jpeg" else ext if ext in IMAGE_EXTENSIONS else ".img"
+    digest = hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
+    rel = f"{person_id // 1000}/{person_id}_{digest}{ext}"
+    target = PERSON_IMAGES_DIR / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    try:
+        with conn.transaction():
+            removed = delete_person_images(conn, person_id, source, keep_url=url)
+            conn.execute(
+                """
+                INSERT INTO person_images (person_id, url, file_path, width, height, source)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                """,
+                (person_id, url, rel, width, height, source),
+            )
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
+    remove_person_image_files([p for p in removed if p != rel])
+    return True
+
+
+def link_person_wikipedia(conn: psycopg.Connection, person_id: int) -> tuple[str, int | None]:
+    """Megkeresi a személy Wikipédia-szócikkét: ha még nincs linkje, a neve alapján (pontos cím, az
+    egyértelműsítő lapok és a nem emberről szóló szócikkek kimaradnak), ha van, a link alapján.
+    Találat esetén kitölti a wikipedia_url-t, a szócikket person-wiki linkként felveszi a links táblába
+    (letöltendőként; letöltés után cikk lesz belőle), és lementi a szócikk fő képét.
+
+    Visszaadja: (wiki_status, a person-wiki link id-ja, ha új link). LookupError, ha nincs ilyen személy;
+    WikiError, ha a Wikipédia nem érhető el (ilyenkor a személyt nem jelöli meg, a következő futás újrapróbálja).
+    """
+    row = conn.execute("SELECT name, wikipedia_url FROM persons WHERE id = %s", (person_id,)).fetchone()
+    if not row:
+        raise LookupError(f"Ismeretlen személy: {person_id}")
+    name, manual_url = row
+
+    if manual_url:
+        # Kézzel megadott link: nem ellenőrizzük, csak az átirányítást követjük, és a képet keressük
+        host = urlparse(manual_url).hostname or ""
+        lang = host.split(".")[0] if host.endswith(".wikipedia.org") else WIKI_LANG
+        page = find_page(wikipedia_title(manual_url) or name, lang)
+        status = "found" if page else "not_found"
+    else:
+        page = find_page(name)
+        if page is None:
+            status = "not_found"
+        elif page.disambiguation:
+            status = "disambiguation"
+        elif not page.wikidata_id or not is_human(page.wikidata_id):
+            status = "not_person"
+        else:
+            status = "found"
+
+    new_link_id = None
+    url = (manual_url or page.url) if status == "found" else manual_url
+    if url:
+        link_id, _, is_new = ensure_link(conn, url, "person-wiki")
+        # Egy már meglévő (pl. page típusú) link is személy-szócikk lesz
+        conn.execute("UPDATE links SET type = 'person-wiki' WHERE id = %s AND type <> 'person-wiki'", (link_id,))
+        new_link_id = link_id if is_new else None
+    conn.execute(
+        "UPDATE persons SET wikipedia_url = %s, wiki_status = %s, wiki_checked_at = now() WHERE id = %s",
+        (url, status, person_id),
+    )
+
+    if status == "found" and page.image_url:
+        try:
+            if save_person_image(conn, person_id, page.image_url):
+                log.info("OK    kép %s: %s", name, page.image_url)
+        except Exception as exc:
+            log.warning("HIBA  kép %s (%s): %s", name, page.image_url, exc)
+    log.info("%-5s %s%s", "OK" if status == "found" else "--", name, f" -> {url}" if url else f" ({status})")
+    return status, new_link_id
+
+
+def link_pending_persons(
+    conn: psycopg.Connection, limit: int, recheck: bool = False
+) -> tuple[dict[str, int], list[int]]:
+    """A még nem keresett (recheck esetén az összes) személy Wikipédia-szócikkének megkeresése, a legtöbb
+    cikkben szereplő elöl. Visszaadja: (darabszám wiki_status szerint + "error", az új person-wiki linkek)."""
+    rows = conn.execute(
+        """
+        SELECT p.id FROM persons p
+        WHERE %(recheck)s OR p.wiki_checked_at IS NULL
+        ORDER BY (SELECT count(*) FROM article_persons ap WHERE ap.person_id = p.id) DESC, p.id
+        LIMIT %(limit)s
+        """,
+        {"recheck": recheck, "limit": limit},
+    ).fetchall()
+    conn.commit()  # személyenként véglegesítünk, így egy megszakított futás eredménye is megmarad
+    counts = {"found": 0, "not_found": 0, "disambiguation": 0, "not_person": 0, "error": 0}
+    new_links: list[int] = []
+    for (person_id,) in rows:
+        try:
+            status, link_id = link_person_wikipedia(conn, person_id)
+            conn.commit()
+        except Exception as exc:
+            conn.rollback()
+            counts["error"] += 1
+            log.warning("HIBA  Wikipédia, személy %s: %s", person_id, exc)
+            continue
+        counts[status] += 1
+        if link_id:
+            new_links.append(link_id)
+    return counts, new_links

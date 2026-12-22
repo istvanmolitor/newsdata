@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { api, displayUrl } from '../api'
 
 const PAGE_SIZE = 50
+const WIKI_STATUS = { not_found: 'nincs szócikk', disambiguation: 'egyértelműsítő lap', not_person: 'nem személy' }
 const route = useRoute()
 const router = useRouter()
 
@@ -56,7 +57,8 @@ watch(q, (value) => {
     <p class="muted small">{{ persons.total }} személy</p>
 
     <p v-if="!persons.items.length && !loading" class="muted">
-      Nincs találat. A személyeket az elemzett cikkekből a <code>make persons</code> gyűjti ki.
+      Nincs találat. A személyeket az elemzett cikkekből a <code>make persons</code> gyűjti ki,
+      a Wikipédia-szócikküket a <code>make wiki</code> keresi meg.
     </p>
     <table v-else>
       <thead>
@@ -69,12 +71,15 @@ watch(q, (value) => {
       </thead>
       <tbody>
         <tr v-for="p in persons.items" :key="p.id">
-          <td><RouterLink :to="{ name: 'person', params: { id: p.id } }">{{ p.name }}</RouterLink></td>
+          <td>
+            <img v-if="p.image_id" :src="api.personImageUrl(p.image_id)" alt="" class="person-thumb" loading="lazy" />
+            <RouterLink :to="{ name: 'person', params: { id: p.id } }">{{ p.name }}</RouterLink>
+          </td>
           <td class="url">
             <a v-if="p.wikipedia_url" :href="p.wikipedia_url" target="_blank" rel="noopener noreferrer">
               {{ displayUrl(p.wikipedia_url) }}
             </a>
-            <span v-else class="muted">–</span>
+            <span v-else class="muted">{{ WIKI_STATUS[p.wiki_status] ?? '–' }}</span>
           </td>
           <td class="num">{{ p.article_count }}</td>
           <td class="num">{{ p.mention_count }}</td>

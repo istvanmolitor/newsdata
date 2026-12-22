@@ -15,7 +15,7 @@ from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup, Tag
 
-LinkType = Literal["article", "page", "rss", "sitemap", "robotstxt"]
+LinkType = Literal["article", "page", "rss", "sitemap", "robotstxt", "person-wiki"]
 LINK_TYPES: tuple[str, ...] = get_args(LinkType)
 
 # JSON-LD típusok, amelyek cikket jelölnek

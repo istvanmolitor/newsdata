@@ -18,6 +18,7 @@ from .config import CORS_ORIGINS
 from .nlp import NlpError
 from .parsers import LinkType, ParseError, registered_parsers
 from .scraper import normalize_host, validate_url
+from .wikipedia import WikiError
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
@@ -195,10 +196,16 @@ class ArticlePerson(BaseModel):
     mentions: int  # ennyiszer említi a cikk
 
 
+WikiStatus = Literal["found", "not_found", "disambiguation", "not_person"]
+
+
 class Person(BaseModel):
     id: int
     name: str
     wikipedia_url: str | None
+    wiki_status: WikiStatus | None  # None: még nem kerestük a Wikipédián (make wiki)
+    wiki_checked_at: datetime | None
+    image_id: int | None  # a személy képe: GET /api/person-images/{id}
     created_at: datetime
     article_count: int
     mention_count: int
@@ -213,6 +220,15 @@ class PersonPage(BaseModel):
 
 class PersonUpdate(BaseModel):
     wikipedia_url: str | None = Field(description="A személy Wikipédia-szócikke; null vagy üres: törlés")
+
+
+class PersonWikiResult(BaseModel):
+    found: int
+    not_found: int
+    disambiguation: int
+    not_person: int
+    error: int
+    new_links: list[int]  # az új person-wiki linkek
 
 
 class PersonExtractResult(BaseModel):
@@ -701,6 +717,29 @@ def extract_persons(limit: int = Query(5000, ge=1, le=100000), rebuild: bool = F
     return {"articles": articles, "persons": persons, "created": created}
 
 
+@api.post("/persons/wiki", response_model=PersonWikiResult)
+def link_persons_wikipedia(limit: int = Query(100, ge=1, le=10000), recheck: bool = False) -> dict:
+    """A még nem keresett (recheck=true esetén az összes) személy Wikipédia-szócikkének megkeresése (lásd
+    POST /persons/{id}/wiki), a legtöbb cikkben szereplő elöl."""
+    with repo.connect() as conn:
+        counts, new_links = repo.link_pending_persons(conn, limit, recheck)
+    return {**counts, "new_links": new_links}
+
+
+@api.post("/persons/{person_id}/wiki", response_model=Person)
+def link_person_wikipedia(person_id: int) -> dict:
+    """A személy Wikipédia-szócikkének megkeresése (a neve, vagy a megadott link alapján). Találat esetén
+    kitölti a linkjét, a szócikket person-wiki linkként felveszi letöltendőként, és lementi a képét."""
+    with repo.connect() as conn:
+        try:
+            repo.link_person_wikipedia(conn, person_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except WikiError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return repo.get_person(conn, person_id)
+
+
 @api.get("/persons/{person_id}", response_model=Person)
 def get_person(person_id: int) -> dict:
     """Egy személy; a cikkei: GET /api/articles?person={id}."""
@@ -719,6 +758,16 @@ def update_person(person_id: int, body: PersonUpdate) -> dict:
         if not repo.update_person(conn, person_id, url):
             raise HTTPException(status_code=404, detail=f"Ismeretlen személy: {person_id}")
         return repo.get_person(conn, person_id)
+
+
+@api.get("/person-images/{image_id}", response_class=FileResponse)
+def person_image(image_id: int) -> FileResponse:
+    """Egy személy lementett képe."""
+    with repo.connect() as conn:
+        path = repo.person_image_file(conn, image_id)
+    if not path or not path.is_file():
+        raise HTTPException(status_code=404, detail=f"Ismeretlen kép: {image_id}")
+    return FileResponse(path)
 
 
 @api.get("/faces/{face_id}.jpg", response_class=FileResponse)

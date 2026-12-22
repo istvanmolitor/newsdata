@@ -15,6 +15,13 @@ const loading = ref(false)
 const editing = ref(false)
 const saving = ref(false)
 const wikiInput = ref('')
+const searching = ref(false)
+const WIKI_STATUS = {
+  found: 'megtalálva',
+  not_found: 'nincs ilyen című szócikk',
+  disambiguation: 'egyértelműsítő lap, add meg kézzel',
+  not_person: 'a szócikk nem személyről szól',
+}
 
 const page = computed(() => Math.max(1, parseInt(route.query.page, 10) || 1))
 const pages = computed(() => Math.max(1, Math.ceil(articles.value.total / PAGE_SIZE)))
@@ -68,6 +75,18 @@ async function save() {
   }
 }
 
+async function searchWikipedia() {
+  searching.value = true
+  error.value = ''
+  try {
+    person.value = await api.linkPersonWikipedia(person.value.id)
+  } catch (e) {
+    error.value = e.message
+  } finally {
+    searching.value = false
+  }
+}
+
 function back() {
   // Ha a listáról jöttünk, oda lépünk vissza (megmarad a lapozás és a keresés)
   if (window.history.state?.back) router.back()
@@ -84,6 +103,7 @@ watch(() => [props.id, page.value], loadArticles, { immediate: true })
   <p v-if="error" class="message message-error">{{ error }}</p>
 
   <section v-if="person" class="card">
+    <img v-if="person.image_id" :src="api.personImageUrl(person.image_id)" :alt="person.name" class="person-photo" />
     <h1>{{ person.name }}</h1>
     <dl class="article-info">
       <dt>Wikipédia</dt>
@@ -104,6 +124,12 @@ watch(() => [props.id, page.value], loadArticles, { immediate: true })
           </a>
           <span v-else class="muted">nincs megadva</span>
           <a href="#" class="small" style="margin-left: 0.75rem" @click.prevent="startEdit">szerkesztés</a>
+          <a href="#" class="small" style="margin-left: 0.75rem" @click.prevent="searching || searchWikipedia()">
+            {{ searching ? 'keresés…' : person.wikipedia_url ? 'szócikk és kép frissítése' : 'keresés a Wikipédián' }}
+          </a>
+          <div v-if="person.wiki_status" class="muted small">
+            {{ WIKI_STATUS[person.wiki_status] }}, {{ formatDate(person.wiki_checked_at) }}
+          </div>
         </template>
       </dd>
       <dt>Cikkek</dt>

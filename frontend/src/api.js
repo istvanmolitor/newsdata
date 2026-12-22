@@ -47,6 +47,8 @@ export const api = {
   },
   getPerson: (id) => request(`/persons/${id}`),
   updatePerson: (id, body) => request(`/persons/${id}`, { method: 'PATCH', body }),
+  linkPersonWikipedia: (id) => request(`/persons/${id}/wiki`, { method: 'POST' }),
+  personImageUrl: (imageId) => `/api/person-images/${imageId}`,
   getArticle: (id) => request(`/articles/${id}`),
   parseLink: (linkId) => request(`/links/${linkId}/parse`, { method: 'POST' }),
   detectFaces: (articleId) => request(`/articles/${articleId}/faces`, { method: 'POST' }),

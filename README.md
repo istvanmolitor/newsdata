@@ -15,6 +15,7 @@
 - `frontend/` – Vue 3 + Vite
 - `data/html/` – letöltött oldalak
 - `data/faces/` – a cikkek képeiről kivágott arcképek (`<domain slug>/<kép id / 1000>/<kép id>_<n>.jpg`)
+- `data/persons/` – a személyek Wikipédia-szócikkének képei (`<személy id / 1000>/<személy id>_<url hash>.<kiterjesztés>`)
 - `data/models/` – az arcfelismerő modell (első használatkor letöltődik)
 
 ## Indítás
@@ -39,6 +40,7 @@ make reclassify [DOMAIN=index.hu]                               # a "page" linke
 make faces [LIMIT=1000] [DOMAIN=index.hu] [RECHECK=1]           # arcfelismerés a cikkek képein
 make nlp [LIMIT=1000] [DOMAIN=index.hu] [REANALYZE=1]           # a magyar cikkek nyelvi elemzése (HuSpaCy)
 make persons [LIMIT=10000] [DOMAIN=index.hu] [REBUILD=1]        # az elemzett cikkek személyeinek felvétele
+make wiki [LIMIT=1000] [RECHECK=1] [DOWNLOAD=1]                  # a személyek Wikipédia-szócikke és képe
 make parsers                                                    # regisztrált domain parserek
 ```
 
@@ -91,6 +93,16 @@ cikkben sem szereplő, Wikipédia link nélküli személyek a parancs végén t�
 Csak a még fel nem dolgozott, illetve azóta újraelemzett cikkeket veszi sorra (`articles.persons_at`), `REBUILD=1`
 esetén mindet. A Wikipédia link a személy oldalán adható meg. A nevek minősége a HuSpaCy névfelismerésén múlik.
 
+A `make wiki` a még nem keresett személyeken megy végig (a legtöbb cikkben szereplő elöl), és a magyar
+Wikipédián (`WIKI_LANG`) megkeresi a nevükkel pontosan egyező című szócikket (az átirányításokat követve). Az
+egyértelműsítő lapok kimaradnak, és csak olyan szócikk fogadható el, amely a Wikidata szerint emberről szól
+(P31 = Q5). Kézzel megadott link esetén nincs ellenőrzés. Találatkor kitölti a `persons.wikipedia_url`-t, a szócikket
+`person-wiki` típusú linkként felveszi a `links` táblába letöltendőként (a `hu.wikipedia.org` domain alá; letöltés
+után a `WikipediaParser` cikket készít belőle), a szócikk fő képét pedig lementi a `data/persons/` mappába és a
+`person_images` táblába. Az eredmény a `persons.wiki_status` mezőbe kerül (`found`, `not_found`, `disambiguation`,
+`not_person`); `RECHECK=1` esetén a már keresett személyeket is újra keresi, `DOWNLOAD=1` az új szócikkeket rögtön
+le is tölti. Ha a linket kézzel módosítják, a következő futás újra feldolgozza a személyt.
+
 Új domain parsere: egy új modul a `backend/newsdata/parsers/` mappában, benne egy `BaseParser`
 leszármazott `domains = ("pelda.hu",)` attribútummal és szelektorokkal (`content_selector`,
 `lead_selector`, `main_image_selector`, `content_exclude`), szükség esetén felülírt `extract_*`
@@ -122,6 +134,9 @@ metódusokkal. A parser automatikusan regisztrálódik.
 | GET | `/api/persons/{id}` | egy személy (a cikkei: `/api/articles?person={id}`) |
 | PATCH | `/api/persons/{id}` | Wikipédia link beállítása `{"wikipedia_url": "https://hu.wikipedia.org/..."}` |
 | POST | `/api/persons/extract?limit=&rebuild=` | a személyek kigyűjtése (mint a `make persons`) |
+| POST | `/api/persons/wiki?limit=&recheck=` | a személyek Wikipédia-szócikkének keresése (mint a `make wiki`) |
+| POST | `/api/persons/{id}/wiki` | egy személy Wikipédia-szócikkének keresése (link + kép) |
+| GET | `/api/person-images/{id}` | egy személy lementett képe |
 | GET | `/api/parsers` | regisztrált domain parserek |
 | GET | `/api/feeds` | az összes RSS csatorna |
 | GET | `/api/domains/{domain}/feeds` | a domain csatornái |
