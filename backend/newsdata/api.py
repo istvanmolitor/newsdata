@@ -188,6 +188,39 @@ class NlpEntity(BaseModel):
 NlpStatus = Literal["done", "skipped", "error"]
 
 
+class ArticlePerson(BaseModel):
+    id: int
+    name: str
+    wikipedia_url: str | None
+    mentions: int  # ennyiszer említi a cikk
+
+
+class Person(BaseModel):
+    id: int
+    name: str
+    wikipedia_url: str | None
+    created_at: datetime
+    article_count: int
+    mention_count: int
+
+
+class PersonPage(BaseModel):
+    items: list[Person]
+    total: int
+    limit: int
+    offset: int
+
+
+class PersonUpdate(BaseModel):
+    wikipedia_url: str | None = Field(description="A személy Wikipédia-szócikke; null vagy üres: törlés")
+
+
+class PersonExtractResult(BaseModel):
+    articles: int  # feldolgozott cikkek
+    persons: int  # cikk–személy kapcsolatok
+    created: int  # új személyek
+
+
 class Article(ArticleSummary):
     content: str | None
     modified_at: datetime | None
@@ -201,6 +234,7 @@ class Article(ArticleSummary):
     sentence_count: int | None
     word_count: int | None  # írásjelek nélkül
     entities: list[NlpEntity]
+    persons: list[ArticlePerson]
 
 
 class NlpToken(BaseModel):
@@ -495,13 +529,14 @@ def list_parsers() -> dict:
 def list_articles(
     domain: str | None = None,
     q: str | None = Query(None, description="Keresés a címben és a leadben"),
+    person: int | None = Query(None, description="Csak az ezt a személyt (id) említő cikkek"),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
 ) -> dict:
-    """A feldolgozott cikkek, a legfrissebb megjelenésű elöl, opcionálisan domainre és szövegre szűrve."""
+    """A feldolgozott cikkek, a legfrissebb megjelenésű elöl, opcionálisan domainre, szövegre és személyre szűrve."""
     with repo.connect() as conn:
         domain_id = require_domain(conn, domain) if domain else None
-        items, total = repo.list_articles(conn, limit, offset, domain_id, (q or "").strip() or None)
+        items, total = repo.list_articles(conn, limit, offset, domain_id, (q or "").strip() or None, person)
     return {"items": items, "total": total, "limit": limit, "offset": offset}
 
 
@@ -510,7 +545,7 @@ def domain_articles(
     domain: str, limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)
 ) -> dict:
     """A domain feldolgozott cikkei, a legfrissebb megjelenésű elöl."""
-    return list_articles(domain=domain, q=None, limit=limit, offset=offset)
+    return list_articles(domain=domain, q=None, person=None, limit=limit, offset=offset)
 
 
 @api.post("/domains/{domain}/articles/parse", response_model=ParseResult)
@@ -628,6 +663,62 @@ def analyze_domain_articles(domain: str, limit: int = Query(200, ge=1, le=5000),
         except NlpError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {"analyzed": analyzed, "skipped": skipped, "failed": failed}
+
+
+# --- Személyek ---
+
+
+def validate_wikipedia_url(url: str | None) -> str | None:
+    url = (url or "").strip()
+    if not url:
+        return None
+    try:
+        url = validate_url(url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not normalize_host(url).endswith("wikipedia.org"):
+        raise HTTPException(status_code=400, detail="Nem Wikipédia link (*.wikipedia.org)")
+    return url
+
+
+@api.get("/persons", response_model=PersonPage)
+def list_persons(
+    q: str | None = Query(None, description="Keresés a névben"),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+) -> dict:
+    """A cikkekben említett személyek, a legtöbb cikkben szereplő elöl."""
+    with repo.connect() as conn:
+        items, total = repo.list_persons(conn, limit, offset, (q or "").strip() or None)
+    return {"items": items, "total": total, "limit": limit, "offset": offset}
+
+
+@api.post("/persons/extract", response_model=PersonExtractResult)
+def extract_persons(limit: int = Query(5000, ge=1, le=100000), rebuild: bool = False) -> dict:
+    """A még fel nem dolgozott (rebuild=true esetén az összes) elemzett cikk személyeinek felvétele."""
+    with repo.connect() as conn:
+        articles, persons, created = repo.extract_pending_persons(conn, limit, None, rebuild)
+    return {"articles": articles, "persons": persons, "created": created}
+
+
+@api.get("/persons/{person_id}", response_model=Person)
+def get_person(person_id: int) -> dict:
+    """Egy személy; a cikkei: GET /api/articles?person={id}."""
+    with repo.connect() as conn:
+        person = repo.get_person(conn, person_id)
+    if not person:
+        raise HTTPException(status_code=404, detail=f"Ismeretlen személy: {person_id}")
+    return person
+
+
+@api.patch("/persons/{person_id}", response_model=Person)
+def update_person(person_id: int, body: PersonUpdate) -> dict:
+    """A személy Wikipédia linkjének beállítása vagy törlése."""
+    url = validate_wikipedia_url(body.wikipedia_url)
+    with repo.connect() as conn:
+        if not repo.update_person(conn, person_id, url):
+            raise HTTPException(status_code=404, detail=f"Ismeretlen személy: {person_id}")
+        return repo.get_person(conn, person_id)
 
 
 @api.get("/faces/{face_id}.jpg", response_class=FileResponse)

@@ -1,6 +1,7 @@
 """Adatbázis-műveletek."""
 
 import logging
+import re
 import shutil
 from pathlib import Path
 
@@ -533,17 +534,26 @@ ARTICLE_LIST_COLUMNS = """
 
 
 def list_articles(
-    conn: psycopg.Connection, limit: int, offset: int, domain_id: int | None = None, q: str | None = None
+    conn: psycopg.Connection,
+    limit: int,
+    offset: int,
+    domain_id: int | None = None,
+    q: str | None = None,
+    person_id: int | None = None,
 ) -> tuple[list[dict], int]:
-    """Cikkek a legfrissebb megjelenésű elöl, opcionálisan domainre és címre/leadre (q) szűrve.
+    """Cikkek a legfrissebb megjelenésű elöl, opcionálisan domainre, címre/leadre (q) és az említett
+    személyre szűrve.
 
     Visszaadja: (cikkek, összes darabszám a szűrés után).
     """
     where = "(%(domain_id)s::bigint IS NULL OR a.domain_id = %(domain_id)s)"
     if q:
         where += " AND (a.title ILIKE %(q)s OR a.lead ILIKE %(q)s)"
+    if person_id is not None:
+        where += " AND EXISTS (SELECT 1 FROM article_persons ap WHERE ap.article_id = a.id AND ap.person_id = %(person_id)s)"
     params = {
         "domain_id": domain_id,
+        "person_id": person_id,
         "q": f"%{q}%" if q else None,
         "limit": limit,
         "offset": offset,
@@ -590,6 +600,15 @@ def get_article(conn: psycopg.Connection, article_id: int) -> dict | None:
                        '[]'
                    ) AS faces
             FROM article_images i WHERE i.article_id = %s ORDER BY i.position
+            """,
+            (article_id,),
+        ).fetchall()
+        article["persons"] = cur.execute(
+            """
+            SELECT p.id, p.name, p.wikipedia_url, ap.mentions
+            FROM article_persons ap JOIN persons p ON p.id = ap.person_id
+            WHERE ap.article_id = %s
+            ORDER BY ap.mentions DESC, p.name
             """,
             (article_id,),
         ).fetchall()
@@ -833,3 +852,159 @@ def analyze_pending(
         with conn.transaction():  # cikkenként véglegesítünk
             counts[analyze_article(conn, article_id)] += 1
     return counts["done"], counts["skipped"], counts["error"]
+
+
+# --- Személyek ---------------------------------------------------------------
+
+PERSON_NAME_RE = re.compile(r"^[^\W\d_][\w.'’-]*(?: [\w.'’-]+)*$")
+
+
+def clean_person_name(name: str) -> str | None:
+    """Az entitás szótári alakja egységesítve (szóközök, szélső írásjelek). None, ha nem tűnik névnek:
+    minden szavának nagybetűvel kell kezdődnie, és legalább egy kétbetűs szót kell tartalmaznia."""
+    name = " ".join(name.split()).strip(" .,;:!?\"'„”“()[]-–")
+    if not name or not PERSON_NAME_RE.match(name):
+        return None
+    words = name.split()
+    if not all(w[0].isupper() for w in words) or not any(len(w.strip(".")) >= 2 for w in words):
+        return None
+    return name
+
+
+def _matches_name_part(word: str, part: str) -> bool:
+    """Egy önálló vezetéknév (vagy angol családnév) a teljes név egyik szava-e. Toleráns a rossz
+    lemmatizálással szemben, ha legfeljebb egy rövid rag maradt a szó végén (Felmérit ~ Felméri)."""
+    return word == part or (len(part) >= 4 and word.startswith(part) and len(word) - len(part) <= 2)
+
+
+def article_person_mentions(entities: list[dict]) -> dict[str, int]:
+    """A cikk PER entitásai névenként megszámolva. Csak a legalább kéttagú nevekből lesz személy; az
+    egyszavas nevek (Orbán, Trump) a cikkben szereplő teljes névhez (Orbán Viktor, Donald Trump) számítanak,
+    ha annak első vagy utolsó szava, és pontosan egy ilyen teljes név van, különben kimaradnak."""
+    counts: dict[str, int] = {}
+    for e in entities:
+        if e.get("label") == "PER" and (name := clean_person_name(e.get("lemma") or e.get("text") or "")):
+            counts[name] = counts.get(name, 0) + 1
+
+    full_names = [n for n in counts if " " in n]
+    result = {name: counts[name] for name in full_names}
+    for name, n in counts.items():
+        if " " in name:
+            continue
+        candidates = [
+            f for f in full_names
+            if _matches_name_part(name, f.split()[0]) or _matches_name_part(name, f.split()[-1])
+        ]
+        if len(candidates) == 1:
+            result[candidates[0]] += n
+    return result
+
+
+def get_or_create_person(conn: psycopg.Connection, name: str) -> tuple[int, bool]:
+    """Visszaadja a személy (id, új-e) párosát, ha még nincs, létrehozza."""
+    row = conn.execute(
+        "INSERT INTO persons (name) VALUES (%s) ON CONFLICT (name) DO NOTHING RETURNING id", (name,)
+    ).fetchone()
+    if row:
+        return row[0], True
+    return conn.execute("SELECT id FROM persons WHERE name = %s", (name,)).fetchone()[0], False
+
+
+def extract_article_persons(conn: psycopg.Connection, article_id: int) -> tuple[int, int]:
+    """A cikk elemzéséből kigyűjti a személyeket: létrehozza a hiányzókat a persons táblában, és újraírja
+    a cikk article_persons kapcsolatait. Visszaadja: (a cikk személyei, ebből új személy)."""
+    row = conn.execute(
+        "SELECT COALESCE(nlp->'entities', '[]') FROM articles WHERE id = %s AND nlp_status = 'done'",
+        (article_id,),
+    ).fetchone()
+    mentions = article_person_mentions(row[0]) if row else {}
+
+    conn.execute("DELETE FROM article_persons WHERE article_id = %s", (article_id,))
+    created = 0
+    for name, n in mentions.items():
+        person_id, is_new = get_or_create_person(conn, name)
+        created += is_new
+        conn.execute(
+            "INSERT INTO article_persons (article_id, person_id, mentions) VALUES (%s, %s, %s)",
+            (article_id, person_id, n),
+        )
+    conn.execute("UPDATE articles SET persons_at = now() WHERE id = %s", (article_id,))
+    return len(mentions), created
+
+
+def extract_pending_persons(
+    conn: psycopg.Connection, limit: int, domain_id: int | None = None, rebuild: bool = False
+) -> tuple[int, int, int]:
+    """A még fel nem dolgozott, vagy azóta újraelemzett (rebuild esetén az összes) elemzett cikk személyeinek
+    kigyűjtése. A végén törli azokat a személyeket, akik már egy cikkben sem szerepelnek (és nincs Wikipédia
+    linkjük). Visszaadja: (feldolgozott cikkek, kapcsolatok, új személyek)."""
+    rows = conn.execute(
+        """
+        SELECT id FROM articles
+        WHERE nlp_status = 'done'
+          AND (%(rebuild)s OR persons_at IS NULL OR persons_at < nlp_at)
+          AND (%(domain_id)s::bigint IS NULL OR domain_id = %(domain_id)s)
+        ORDER BY id
+        LIMIT %(limit)s
+        """,
+        {"rebuild": rebuild, "domain_id": domain_id, "limit": limit},
+    ).fetchall()
+    links = created = 0
+    for (article_id,) in rows:
+        with conn.transaction():  # cikkenként véglegesítünk
+            n, c = extract_article_persons(conn, article_id)
+        links += n
+        created += c
+    # A már egy cikkben sem szereplő személyek törlése, kivéve, ha kézzel megadott Wikipédia linkjük van
+    conn.execute(
+        """
+        DELETE FROM persons p
+        WHERE p.wikipedia_url IS NULL
+          AND NOT EXISTS (SELECT 1 FROM article_persons ap WHERE ap.person_id = p.id)
+        """
+    )
+    return len(rows), links, created
+
+
+def list_persons(
+    conn: psycopg.Connection, limit: int, offset: int, q: str | None = None
+) -> tuple[list[dict], int]:
+    """A személyek a legtöbb cikkben szereplő elöl, opcionálisan névre (q) szűrve.
+
+    Visszaadja: (személyek, összes darabszám a szűrés után).
+    """
+    where = "p.name ILIKE %(q)s" if q else "TRUE"
+    params = {"q": f"%{q}%" if q else None, "limit": limit, "offset": offset}
+    cur = conn.cursor(row_factory=dict_row)
+    total = cur.execute(f"SELECT count(*) AS n FROM persons p WHERE {where}", params).fetchone()["n"]
+    rows = cur.execute(
+        f"""
+        SELECT p.id, p.name, p.wikipedia_url, p.created_at,
+               count(ap.article_id) AS article_count, COALESCE(sum(ap.mentions), 0) AS mention_count
+        FROM persons p LEFT JOIN article_persons ap ON ap.person_id = p.id
+        WHERE {where}
+        GROUP BY p.id
+        ORDER BY article_count DESC, mention_count DESC, p.name
+        LIMIT %(limit)s OFFSET %(offset)s
+        """,
+        params,
+    ).fetchall()
+    return rows, total
+
+
+def get_person(conn: psycopg.Connection, person_id: int) -> dict | None:
+    return conn.cursor(row_factory=dict_row).execute(
+        """
+        SELECT p.id, p.name, p.wikipedia_url, p.created_at,
+               count(ap.article_id) AS article_count, COALESCE(sum(ap.mentions), 0) AS mention_count
+        FROM persons p LEFT JOIN article_persons ap ON ap.person_id = p.id
+        WHERE p.id = %s
+        GROUP BY p.id
+        """,
+        (person_id,),
+    ).fetchone()
+
+
+def update_person(conn: psycopg.Connection, person_id: int, wikipedia_url: str | None) -> bool:
+    cur = conn.execute("UPDATE persons SET wikipedia_url = %s WHERE id = %s", (wikipedia_url, person_id))
+    return cur.rowcount > 0

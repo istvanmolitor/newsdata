@@ -38,6 +38,7 @@ make parse [LIMIT=1000] [DOMAIN=index.hu] [REPARSE=1]           # letöltött ci
 make reclassify [DOMAIN=index.hu]                               # a "page" linkek típusának újbóli megállapítása
 make faces [LIMIT=1000] [DOMAIN=index.hu] [RECHECK=1]           # arcfelismerés a cikkek képein
 make nlp [LIMIT=1000] [DOMAIN=index.hu] [REANALYZE=1]           # a magyar cikkek nyelvi elemzése (HuSpaCy)
+make persons [LIMIT=10000] [DOMAIN=index.hu] [REBUILD=1]        # az elemzett cikkek személyeinek felvétele
 make parsers                                                    # regisztrált domain parserek
 ```
 
@@ -79,6 +80,17 @@ Ha újrafeldolgozáskor a cikk szövege megváltozik, az elemzés törlődik, é
 A modell pip csomag, a `make install-nlp` telepíti (alapból `hu_core_news_md`; pontosabb, de nagyobb:
 `make install-nlp NLP_MODEL=hu_core_news_lg NLP_MODEL_VERSION=...`, és futtatáskor `NLP_MODEL=hu_core_news_lg` env változó).
 
+## Személyek
+
+A `make persons` végigmegy az elemzett cikkeken (`nlp_status = 'done'`), és a `PER` entitások szótári alakjából
+létrehozza a hiányzó személyeket a `persons` táblában (`id`, `name`, `wikipedia_url`); a cikk és a személy
+kapcsolata, az említések számával, az `article_persons` táblába kerül. Csak a legalább kéttagú, csupa nagybetűvel
+kezdődő szóból álló nevekből lesz személy. Egy cikken belül az önálló vezeték- vagy családnév (Orbán, Trump) a
+cikkben szereplő teljes névhez (Orbán Viktor, Donald Trump) számít, ha egyértelmű, különben kimarad. A már egy
+cikkben sem szereplő, Wikipédia link nélküli személyek a parancs végén törlődnek.
+Csak a még fel nem dolgozott, illetve azóta újraelemzett cikkeket veszi sorra (`articles.persons_at`), `REBUILD=1`
+esetén mindet. A Wikipédia link a személy oldalán adható meg. A nevek minősége a HuSpaCy névfelismerésén múlik.
+
 Új domain parsere: egy új modul a `backend/newsdata/parsers/` mappában, benne egy `BaseParser`
 leszármazott `domains = ("pelda.hu",)` attribútummal és szelektorokkal (`content_selector`,
 `lead_selector`, `main_image_selector`, `content_exclude`), szükség esetén felülírt `extract_*`
@@ -94,7 +106,7 @@ metódusokkal. A parser automatikusan regisztrálódik.
 | GET | `/api/domains/{domain}/links?status=&type=&limit=&offset=` | a domain linkjei |
 | POST | `/api/links` | linkek felvétele `{"urls": [...], "download": true, "type": "article"}` (`type` elhagyható) |
 | POST | `/api/links/{id}/parse` | egy letöltött link (újra)feldolgozása |
-| GET | `/api/articles?domain=&q=&limit=&offset=` | cikkek, legfrissebb elöl |
+| GET | `/api/articles?domain=&q=&person=&limit=&offset=` | cikkek, legfrissebb elöl |
 | GET | `/api/articles/{id}` | egy cikk szöveggel és képekkel |
 | GET | `/api/domains/{domain}/articles` | a domain cikkei |
 | POST | `/api/domains/{domain}/articles/parse?reparse=` | a domain letöltött cikkeinek feldolgozása |
@@ -106,6 +118,10 @@ metódusokkal. A parser automatikusan regisztrálódik.
 | GET | `/api/articles/{id}/nlp` | a cikk szövege és a teljes nyelvi elemzés |
 | POST | `/api/articles/{id}/nlp` | a cikk (újbóli) nyelvi elemzése |
 | POST | `/api/domains/{domain}/nlp?limit=&reanalyze=` | a domain még nem elemzett cikkeinek nyelvi elemzése |
+| GET | `/api/persons?q=&limit=&offset=` | személyek, a legtöbb cikkben szereplő elöl |
+| GET | `/api/persons/{id}` | egy személy (a cikkei: `/api/articles?person={id}`) |
+| PATCH | `/api/persons/{id}` | Wikipédia link beállítása `{"wikipedia_url": "https://hu.wikipedia.org/..."}` |
+| POST | `/api/persons/extract?limit=&rebuild=` | a személyek kigyűjtése (mint a `make persons`) |
 | GET | `/api/parsers` | regisztrált domain parserek |
 | GET | `/api/feeds` | az összes RSS csatorna |
 | GET | `/api/domains/{domain}/feeds` | a domain csatornái |

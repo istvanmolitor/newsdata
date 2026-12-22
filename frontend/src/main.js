@@ -8,6 +8,8 @@ import FeedsView from './views/FeedsView.vue'
 import ArticlesView from './views/ArticlesView.vue'
 import ArticleView from './views/ArticleView.vue'
 import ImagesView from './views/ImagesView.vue'
+import PersonsView from './views/PersonsView.vue'
+import PersonView from './views/PersonView.vue'
 import './style.css'
 
 const router = createRouter({
@@ -20,6 +22,8 @@ const router = createRouter({
     { path: '/articles', name: 'articles', component: ArticlesView },
     { path: '/articles/:id', name: 'article', component: ArticleView, props: true },
     { path: '/images', name: 'images', component: ImagesView },
+    { path: '/persons', name: 'persons', component: PersonsView },
+    { path: '/persons/:id', name: 'person', component: PersonView, props: true },
   ],
 })
 

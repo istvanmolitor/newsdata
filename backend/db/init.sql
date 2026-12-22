@@ -114,3 +114,24 @@ ALTER TABLE articles ADD COLUMN IF NOT EXISTS nlp_error TEXT;
 
 -- A még nem elemzett cikkek gyors lekérdezéséhez
 CREATE INDEX IF NOT EXISTS articles_nlp_pending_idx ON articles (id) WHERE nlp_status IS NULL;
+
+-- A cikkekben említett személyek (a nyelvi elemzés PER entitásaiból, make persons)
+CREATE TABLE IF NOT EXISTS persons (
+    id            BIGSERIAL PRIMARY KEY,
+    name          TEXT NOT NULL UNIQUE,  -- szótári alak, pl. Orbán Viktor
+    wikipedia_url TEXT,                  -- NULL, amíg nincs megadva
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Melyik cikk melyik személyt említi, és hányszor
+CREATE TABLE IF NOT EXISTS article_persons (
+    article_id BIGINT NOT NULL REFERENCES articles (id) ON DELETE CASCADE,
+    person_id  BIGINT NOT NULL REFERENCES persons (id) ON DELETE CASCADE,
+    mentions   INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (article_id, person_id)
+);
+
+CREATE INDEX IF NOT EXISTS article_persons_person_idx ON article_persons (person_id);
+
+-- A személyek kigyűjtésének ideje; ha a cikket azóta újraelemeztük (nlp_at későbbi), újra feldolgozzuk
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS persons_at TIMESTAMPTZ;

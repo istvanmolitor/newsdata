@@ -147,6 +147,18 @@ def cmd_nlp(args: argparse.Namespace) -> int:
     return 0 if failed == 0 else 1
 
 
+def cmd_persons(args: argparse.Namespace) -> int:
+    with repo.connect() as conn:
+        try:
+            domain_id = find_domain_id(conn, args.domain)
+        except LookupError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        articles, links, created = repo.extract_pending_persons(conn, args.limit, domain_id, args.rebuild)
+    print(f"Személyek: {articles} cikk feldolgozva, {links} említett személy, ebből {created} új")
+    return 0
+
+
 def cmd_parsers(_: argparse.Namespace) -> int:
     for host, name in registered_parsers().items():
         print(f"{host:30} {name}")
@@ -204,6 +216,14 @@ def main() -> int:
     nlp.add_argument("-d", "--domain", help="Csak ennek a domainnek a cikkei")
     nlp.add_argument("--reanalyze", action="store_true", help="A már elemzett cikkeket is újra elemzi")
     nlp.set_defaults(func=cmd_nlp)
+
+    persons = subparsers.add_parser(
+        "persons", help="Az elemzett cikkekben említett személyek felvétele a persons táblába"
+    )
+    persons.add_argument("limit", type=int, nargs="?", default=10000, help="Legfeljebb ennyi cikket dolgoz fel")
+    persons.add_argument("-d", "--domain", help="Csak ennek a domainnek a cikkei")
+    persons.add_argument("--rebuild", action="store_true", help="A már feldolgozott cikkeket is újra feldolgozza")
+    persons.set_defaults(func=cmd_persons)
 
     parsers = subparsers.add_parser("parsers", help="A regisztrált domain parserek listája")
     parsers.set_defaults(func=cmd_parsers)

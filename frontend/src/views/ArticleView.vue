@@ -18,7 +18,10 @@ const ENTITY_LABELS = { PER: 'Személyek', ORG: 'Szervezetek', LOC: 'Helyek', MI
 // Az entitások típusonként, szótári alak szerint összevonva, a gyakoribb elöl
 const entityGroups = computed(() => {
   const groups = {}
+  // Ha a személyeket már kigyűjtöttük (make persons), azokat linkként külön mutatjuk
+  const hasPersons = (article.value?.persons.length ?? 0) > 0
   for (const e of article.value?.entities ?? []) {
+    if (hasPersons && e.label === 'PER') continue
     const counts = (groups[e.label] ??= new Map())
     counts.set(e.lemma, (counts.get(e.lemma) ?? 0) + 1)
   }
@@ -157,6 +160,19 @@ watch(() => props.id, load, { immediate: true })
       <p class="muted small">
         {{ article.sentence_count }} mondat, {{ article.word_count }} szó, {{ article.entities.length }} entitás
       </p>
+      <div v-if="article.persons.length" class="entity-group">
+        <h3>Személyek</h3>
+        <p class="tags">
+          <RouterLink
+            v-for="p in article.persons"
+            :key="p.id"
+            :to="{ name: 'person', params: { id: p.id } }"
+            class="badge entity-PER"
+          >
+            {{ p.name }}<span v-if="p.mentions > 1" class="count">{{ p.mentions }}</span>
+          </RouterLink>
+        </p>
+      </div>
       <div v-for="g in entityGroups" :key="g.label" class="entity-group">
         <h3>{{ g.name }}</h3>
         <p class="tags">

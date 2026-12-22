@@ -26,9 +26,10 @@ export const api = {
     return request(`/domains/${encodeURIComponent(host)}/links?${params}`)
   },
   addLinks: (urls, download) => request('/links', { method: 'POST', body: { urls, download } }),
-  listArticles: ({ domain, q, limit, offset }) => {
+  listArticles: ({ domain, q, person, limit, offset }) => {
     const params = new URLSearchParams({ limit, offset })
     if (domain) params.set('domain', domain)
+    if (person) params.set('person', person)
     if (q) params.set('q', q)
     return request(`/articles?${params}`)
   },
@@ -39,6 +40,13 @@ export const api = {
     if (face) params.set('face', face)
     return request(`/images?${params}`)
   },
+  listPersons: ({ q, limit, offset }) => {
+    const params = new URLSearchParams({ limit, offset })
+    if (q) params.set('q', q)
+    return request(`/persons?${params}`)
+  },
+  getPerson: (id) => request(`/persons/${id}`),
+  updatePerson: (id, body) => request(`/persons/${id}`, { method: 'PATCH', body }),
   getArticle: (id) => request(`/articles/${id}`),
   parseLink: (linkId) => request(`/links/${linkId}/parse`, { method: 'POST' }),
   detectFaces: (articleId) => request(`/articles/${articleId}/faces`, { method: 'POST' }),
@@ -60,4 +68,14 @@ export const api = {
 
 export function formatDate(value) {
   return value ? new Date(value).toLocaleString('hu-HU') : '–'
+}
+
+// Olvasható URL (a %-kódolt ékezetek visszaalakítva), séma nélkül
+export function displayUrl(url) {
+  const short = url.replace(/^https?:\/\//, '')
+  try {
+    return decodeURI(short)
+  } catch {
+    return short
+  }
 }
